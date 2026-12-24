@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "dataset": "NYISO 2025 Day-Ahead Market (DAM) Hourly Zonal LBMP",
+  "source_index_url": "https://mis.nyiso.com/public/P-2Alist.htm",
+  "fetched_utc": "2026-12-24T14:28:12Z",
+  "zones": [
+    "CAPITL",
+    "CENTRL",
+    "DUNWOD",
+    "GENESE",
+    "HUD VL",
+    "LONGIL",
+    "MHK VL",
+    "MILLWD",
+    "N.Y.C.",
+    "NORTH",
+    "WEST"
+  ],
+  "hours_per_zone": 8760,
+  "total_zone_hours": 96360,
+  "files": [
+    {
+      "path": "data/raw/20250101damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250101damlbmp_zone_csv.zip",
+      "bytes": 132068,
+      "sha256": "dd0de661a2eb63ee43c9e9ffa9cb4e73409e345b5751b5e5eb39e1f15897a1ca"
+    },
+    {
+      "path": "data/raw/20250201damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250201damlbmp_zone_csv.zip",
+      "bytes": 114140,
+      "sha256": "52e0e2e4e69cbe6128886406cc0c4413f0c573453d0ad3afaa13e71ab493131a"
+    },
+    {
+      "path": "data/raw/20250301damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250301damlbmp_zone_csv.zip",
+      "bytes": 113173,
+      "sha256": "b9a2c9e74f2916c16919ba3b2d880667c02b017b085b5813dbdeb1c556222044"
+    },
+    {
+      "path": "data/raw/20250401damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250401damlbmp_zone_csv.zip",
+      "bytes": 109549,
+      "sha256": "f8d7d67d364f9eefd306d4b509d8ea3a0e68b95ea926fb779ef592304ac810bc"
+    },
+    {
+      "path": "data/raw/20250501damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250501damlbmp_zone_csv.zip",
+      "bytes": 113923,
+      "sha256": "9cb2e545d4219947619ef68813b84a25bd48e7cb51fafe7b4a9769b46a4791ff"
+    },
+    {
+      "path": "data/raw/20250601damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250601damlbmp_zone_csv.zip",
+      "bytes": 109288,
+      "sha256": "d61ac54ab24e2ab72bb2261243febf9d1ced25d19dd5965500333eef9b042b13"
+    },
+    {
+      "path": "data/raw/20250701damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250701damlbmp_zone_csv.zip",
+      "bytes": 115561,
+      "sha256": "7d1ab5b53bbf60fda665e291411aacd5eb69cdbe92353ffb6475cf0d75eff8fe"
+    },
+    {
+      "path": "data/raw/20250801damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250801damlbmp_zone_csv.zip",
+      "bytes": 108509,
+      "sha256": "0428dcfeeb1507c54a894ad3296a1dce7eb646c211444809e27479fc1082e337"
+    },
+    {
+      "path": "data/raw/20250901damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20250901damlbmp_zone_csv.zip",
+      "bytes": 113255,
+      "sha256": "5fcaf4eccb54522abae69b9e21d53cefa6e04d5fd81e1e9d974a3555017862d8"
+    },
+    {
+      "path": "data/raw/20251001damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20251001damlbmp_zone_csv.zip",
+      "bytes": 111125,
+      "sha256": "d328abff79d49ddf0300b31102a54ac8188e387f28423b9add78aadb08db9cde"
+    },
+    {
+      "path": "data/raw/20251101damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20251101damlbmp_zone_csv.zip",
+      "bytes": 108869,
+      "sha256": "a7761c608e37da08982b9514929726318f46faf3ec4920933dabbb9476ce8698"
+    },
+    {
+      "path": "data/raw/20251201damlbmp_zone_csv.zip",
+      "role": "raw_nyiso_zip",
+      "url": "https://mis.nyiso.com/public/csv/damlbmp/20251201damlbmp_zone_csv.zip",
+      "bytes": 122191,
+      "sha256": "c4ea75c17f000ffa0a03196ebc7ed83cb3870c2b0c6e82c749ade312902a9cb9"
+    },
+    {
+      "path": "data/nyiso_2025_lbmp.csv",
+      "role": "derived_normalized_csv",
+      "bytes": 3731644,
+      "sha256": "32e512b8560d3fcefa8b19ba9c0cab9242e89a4fd78c31f78d95100683f37d2f"
+    },
+    {
+      "path": "data/nyiso_2025_prices.npz",
+      "role": "derived_price_matrix_npz",
+      "bytes": 1472792,
+      "sha256": "303c532b327633d165d3ebd7401a065d56a567bb2d8b9662593a6d78c8bbbf5e"
+    },
+    {
+      "path": "data/nyiso_2025_summary.json",
+      "role": "derived_summary_json",
+      "bytes": 4740,
+      "sha256": "6981c113ce0ca1cd1942cd9d7e9c56e257bd870c37e8c86558911a69a606183b"
+    }
+  ]
+}
