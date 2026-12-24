@@ -2,21 +2,24 @@
 
 # storagearb-silicon
 
-**Grid-scale battery energy storage arbitrage valuation via exact Bellman backward-induction Dynamic Programming, implemented as a raw Python-emitted Apple Silicon AArch64 + NEON Mach-O binary (`16,768 B`, zero libc/libm imports).**
+**Grid-scale battery energy storage arbitrage valuation via exact Bellman backward-induction Dynamic Programming, implemented as a raw Python-emitted Apple Silicon AArch64 + NEON Mach-O binary (`16,768 B` / `16.4 KiB`, zero libc/libm imports).**
 
-Evaluated on full calendar-year **2025 NYISO Day-Ahead Market (DAM) Hourly Zonal LBMP** prices across all **11 NYISO load zones** (`96,360` real zone-hours), cross-verified bit-for-bit against matched **NEON-C** and **Scalar-C** baselines, an independent **Python NumPy** oracle (both Van Herk $O(T \cdot S)$ and direct brute-force $O(T \cdot S \cdot K)$), and continuous-SoC **SciPy HiGHS LP & MILP** oracles.
+Evaluated on full calendar-year **2025 NYISO Day-Ahead Market (DAM) Hourly Zonal LBMP** prices across all **11 NYISO load zones** (`96,360` real zone-hours):
+- **Bit-identical (`0.000e+00` across all 12 result fields and all hourly trajectories)** between `dist/storagearb_arm64`, matched **NEON-C**, and matched **Scalar-C** across all `1,100` scenarios.
+- **Verified to `< 1e-10` (`1.46e-11` max rollout diff, `6.91e-11` max $V_0$ diff)** against an independent **Python NumPy** Van Herk $O(T \cdot S)$ oracle and direct brute-force $O(T \cdot S \cdot K)$ Bellman DP.
+- **Bounded above** by continuous-SoC **SciPy HiGHS MILP** (`mip_rel_gap=0.0`, verified against `mip_dual_bound`) and **LP** oracles.
 
 ---
 
 ## Headline Results (All From `data/benchmark_results.json`)
 
 - **Throughput (1,100 full-year 8,760h DP solves = 9,636,000 zone-hours, `S=51`):**
-  - **Raw ARM64+NEON (`dist/storagearb_arm64`, `16,768 B`, `791` instructions, `27` `.2d` NEON opcodes):** **`815.55 ms` median** (`0.741 ms/solve`, **`11.815M` zone-hours/sec**)
-  - **Matched NEON-C (`clang -O3`):** `932.06 ms` median (`0.847 ms/solve`) — raw ARM64+NEON is **`1.14x` faster**
-  - **Matched Scalar-C (`clang -O3 -fno-tree-vectorize -fno-slp-vectorize`):** `1,667.14 ms` median (`1.516 ms/solve`) — raw ARM64+NEON is **`2.04x` faster**
-  - **SciPy HiGHS Continuous LP (`method='highs'`):** `66.95 ms/solve` median — **`90.3x` slower** per solve
-  - **Python NumPy Van Herk DP:** `461.10 ms/solve` median — **`621.9x` slower** per solve
-- **Cross-Binary Numerical Precision:** `0.000e+00` maximum absolute difference across all 1,100 full-year scenarios (`V_0`, forward-rollout net profit, and equivalent full cycles) between `dist/storagearb_arm64`, `NEON-C`, and `Scalar-C`.
+  - **Raw ARM64+NEON (`dist/storagearb_arm64`, `16,768 B` = `16.4 KiB`, `924` instructions, `27` `.2d` NEON opcodes):** **`1,398.57 ms` (`1398.57 ms`) median** (`1.271 ms/solve`, **`6.890M` zone-hours/sec**)
+  - **Matched NEON-C (`clang -O3`):** `1,722.89 ms` (`1722.89 ms`) median (`1.566 ms/solve`) — raw ARM64+NEON is **`1.23x` faster**
+  - **Matched Scalar-C (`clang -O3 -fno-tree-vectorize -fno-slp-vectorize`):** `2,738.37 ms` (`2738.37 ms`) median (`2.489 ms/solve`) — raw ARM64+NEON is **`1.96x` faster**
+  - **SciPy HiGHS Continuous LP (`linprog(method='highs')`):** `102.75 ms/solve` median — **`80.8x` slower** per solve
+  - **Python NumPy Van Herk DP (`S=51`):** `446.63 ms/solve` median — **`351.3x` slower** per solve
+- **Cross-Binary Numerical Precision:** `0.000e+00` maximum absolute difference across all `12` result fields and all `1,100` full-year scenarios between `dist/storagearb_arm64`, `NEON-C`, and `Scalar-C`; `1.46e-11` max rollout difference vs NumPy Van Herk DP across the 11-zone reference benchmark.
 - **NYISO 2025 4h / 85% RTE / $\kappa = \$5/\text{MWh}$ Valuation (`S=101`):**
   - Top arbitrage zones: **`LONGIL` (`$45.61/kW-yr`, `344.1` EFC)**, **`CAPITL` (`$44.94/kW-yr`, `348.4` EFC)**, **`N.Y.C.` (`$37.36/kW-yr`, `326.4` EFC)**
   - Lowest arbitrage zone: **`WEST` (`$24.31/kW-yr`, `273.8` EFC)**
@@ -39,12 +42,14 @@ Discretize the state of charge (SoC) onto $S$ uniform lattice states $e_s = s \c
 
 $$V_t(s) = \max_{s' \in F(s)} \Big[ p_t (d - b) - \kappa (b + d) + V_{t+1}(s') \Big], \quad t = T-1, \dots, 0$$
 
-with terminal condition $V_T(s) = 0$ for $s \ge s_{\text{term,min}}$ and $V_T(s) = -10^{300}$ (finite infeasible sentinel) for $s < s_{\text{term,min}}$.
+with terminal condition $V_T(s) = 0$ for $s \ge s_{\text{term,min}}$ and $V_T(s) = -10^{300}$ (finite infeasible sentinel) for $s < s_{\text{term,min}}$. If $s_{\text{term,min}} > s_{\text{init}} + T \cdot K_c$ (or if post-rollout $s_T < s_{\text{term,min}}$ or $V_0 \le -10^{200}$), all three binaries reject the scenario deterministically with **`EXIT_INFEASIBLE (13)`** (and the Python oracles raise `ValueError`) rather than returning a bogus zero-revenue rollout.
 
 Each hourly transition $s \to s'$ enforces **strict physical inverter mutual exclusivity** ($b_t \cdot d_t = 0$):
 - **Idle ($s' = s$):** $b = 0$, $d = 0$, reward $= 0$.
 - **Charge ($s < s' \le \min(S-1, s + K_c)$):** AC grid draw $b = \frac{(s' - s)\Delta e}{\eta_c} \le P_{\max}$, where $K_c = \min\!\left(S-1, \lfloor \frac{\eta_c P_{\max}}{\Delta e} + 10^{-12} \rfloor\right)$ and $c_t^{\text{chg}} = -(p_t + \kappa)\frac{\Delta e}{\eta_c}$.
 - **Discharge ($\max(0, s - K_d) \le s' < s$):** AC grid injection $d = \eta_d (s - s')\Delta e \le P_{\max}$, where $K_d = \min\!\left(S-1, \lfloor \frac{P_{\max}}{\eta_d \Delta e} + 10^{-12} \rfloor\right)$ and $c_t^{\text{dis}} = (p_t - \kappa)\eta_d \Delta e$.
+
+Ratios $\ge S - 1$ are clamped directly to $S - 1$ **before** integer conversion (`floor`/`fcvtms`), preventing undefined behavior in C and keeping C and ARM64 bit-identical even for extreme finite $P_{\max}/E_{\max}$ ratios exceeding `INT64_MAX`.
 
 ### Exact Separable Reduction to $O(T \cdot S)$ via Van Herk / Gil-Werman
 
@@ -66,7 +71,7 @@ Applying the **Van Herk / Gil-Werman (1992)** block prefix/suffix sliding-window
   - Spring-forward 23h day: `03/09/2025`
   - Fall-back 25h day: `11/02/2025` (repeated timestamp `11/02/2025 01:00` preserved as two distinct consecutive hourly observations in chronological file order)
   - Negative-price regime: **`7` real negative-price hours in `CENTRL`** (minimum LBMP **`-$4.37/MWh`**); highest spike **`$550.69/MWh`** in `CAPITL` (`$476.00/MWh` in `LONGIL`, `$425.00/MWh` in `N.Y.C.`).
-- **Integrity Pinning:** All 12 raw NYISO ZIP archives and 3 derived files (`data/nyiso_2025_lbmp.csv`, `data/nyiso_2025_prices.npz`, `data/nyiso_2025_summary.json`) are SHA-256 pinned in `data/manifest.json`. `scripts/fetch_data.py` defaults to read-only `--verify` and fails closed on any missing/empty manifest or hash mismatch.
+- **Integrity Pinning:** All 12 raw NYISO ZIP archives and 3 derived files (`data/nyiso_2025_lbmp.csv`, `data/nyiso_2025_prices.npz`, `data/nyiso_2025_summary.json`) are SHA-256 pinned in `data/manifest.json`. `scripts/fetch_data.py` defaults to read-only `--verify`, requiring the exact expected set of `15` unique paths (rejecting duplicates or missing entries), verifying every SHA-256 hash, and confirming raw-ZIP-to-NPZ bit-exactness. Existing pins are never overwritten unless `--update-manifest` is passed explicitly.
 
 ---
 
@@ -74,10 +79,10 @@ Applying the **Van Herk / Gil-Werman (1992)** block prefix/suffix sliding-window
 
 `src/emit_storagearb_arm64.py` directly emits the raw Mach-O executable `dist/storagearb_arm64` from Python without a C compiler, assembler, linker, or runtime library:
 
-- **Binary Footprint:** `16,768 bytes` (`__text = 3,164 bytes = 791 instructions`), `nm -u` empty (`rc=0`), `otool -L` zero linked dylibs, valid ad-hoc `codesign -vvv`.
+- **Binary Footprint:** `16,768 B` (`16.4 KiB` / `16.8 KB`; `__text = 3,696 bytes = 924 instructions`), `nm -u` empty (`rc=0`), `otool -L` zero linked dylibs, valid ad-hoc `codesign -vvv`.
 - **2-Wide NEON `.2d` Paired Van Herk Engine:** Consecutive scenarios sharing `(S, K_c, K_d)` are paired into 128-bit `float64x2_t` / `uint64x2_t` NEON registers (`557` batches across the `1,100`-scenario sweep). Uses `27` genuine `.2d` vector opcodes (`fmla.2d`, `fmls.2d`, `fadd.2d`, `fsub.2d`, `fmul.2d`, `fcmgt.2d`, `fcmge.2d`, `add.2d`, `sub.2d`, `dup.2d`) and `33` `.16b` vector opcodes including in-place `bit.16b` masked updates.
-- **Zero Stack Spills in the 8,760-Hour Inner Loop:** All 12 scratch array base pointers (`x0..x11`), loop invariants (`S`, `W_c`, `W_d`, `L_c`, `S-1`, `K_c`, `K_d`, block remainders, price & policy row pointers), and 5 NEON constant vectors (`v24..v28`) stay register-resident throughout the entire backward-induction time loop. Platform-reserved `x18` is never touched.
-- **Hardware Counter Timing (`CNTFRQ_EL0` / `CNTVCT_EL0`):** Each binary records its own live `CNTFRQ_EL0` and `isb`-fenced `CNTVCT_EL0` deltas into the `SARO0001` output header, converted via overflow-safe integer division (`q * 1e9 + (r * 1e9) // freq`). Notably, on modern macOS ARM64, the C baselines linked against the current SDK observe a `1,000,000,000 Hz` `CNTFRQ_EL0`, while the raw Mach-O binary declaring macOS 14 `LC_BUILD_VERSION` observes `24,000,000 Hz` — demonstrating why recording live `CNTFRQ_EL0` per binary is mandatory for wall-clock fidelity.
+- **Zero Stack Spills & Clean Register Hygiene:** All 12 scratch array base pointers (`x0..x11`), loop invariants, and 5 NEON constant vectors (`v24..v28`) stay register-resident throughout the 8,760-hour backward-induction loop. Platform-reserved `x18` and Apple frame-pointer `x29` are never touched.
+- **Hardware Counter Timing (`CNTFRQ_EL0` / `CNTVCT_EL0`):** Each binary records its own live `CNTFRQ_EL0` and `isb`-fenced `CNTVCT_EL0` deltas into the `SARO0001` output header with identical `kernel_t0/t1` and `total_t0/t1` boundaries across ARM64, NEON-C, and Scalar-C (total timer stops right at `kernel_t1` before header formatting and output write). On macOS ARM64, C baselines linked against the current SDK observe `1,000,000,000 Hz` `CNTFRQ_EL0`, while the raw Mach-O declaring macOS 14 `LC_BUILD_VERSION` observes `24,000,000 Hz`, showing why per-binary `CNTFRQ_EL0` capture is mandatory.
 
 ---
 
@@ -85,16 +90,18 @@ Applying the **Van Herk / Gil-Werman (1992)** block prefix/suffix sliding-window
 
 Measured on Apple Silicon (`Darwin arm64`), **7 interleaved round-robin repetitions** (after 1 untimed warmup per binary) on the **1,100-scenario NYISO 2025 sweep** (`11 zones × 5 durations × 4 RTEs × 5 degradation costs`, `8,760h`, `S=51`, `841,344 B` input). Python/SciPy oracles were timed directly across all 11 zones at `D=4h, RTE=85%, κ=$5/MWh`.
 
-| Implementation | Binary Size | `CNTFRQ_EL0` | 1,100-Solve Kernel Median (Min–Max) | Per-Solve Median | Throughput (M zone-hr/s) | Ratio vs ARM64+NEON | Max Diff vs Scalar-C |
+| Implementation | Binary Size | `CNTFRQ_EL0` | 1,100-Solve Kernel Median (Min–Max) | Per-Solve Median | Throughput (M zone-hr/s) | Ratio vs ARM64+NEON | Max Diff vs Scalar-C (All 12 Fields) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Raw ARM64+NEON** (`dist/storagearb_arm64`) | **16,768 B** | 24,000,000 Hz | **815.55 ms** (812.92–948.65) | **0.741 ms** | **11.815** | **1.00x** | `0.000e+00` |
-| **Matched NEON-C** (`clang -O3`) | 33,792 B | 1,000,000,000 Hz | 932.06 ms (924.70–1,031.25) | 0.847 ms | 10.338 | 1.14x slower | `0.000e+00` |
-| **Matched Scalar-C** (`-O3 -fno-tree-vectorize -fno-slp-vectorize`) | 33,632 B | 1,000,000,000 Hz | 1,667.14 ms (1,655.43–1,961.06) | 1.516 ms | 5.780 | 2.04x slower | ref |
-| **SciPy HiGHS LP** (`linprog(method='highs')`) | — | — | *(11 zones timed)* | 66.950 ms | 0.131 | 90.3x slower | continuous UB |
-| **Python NumPy DP** (Van Herk `S=51`) | — | — | *(11 zones timed)* | 461.096 ms | 0.019 | 621.9x slower | `< 1e-10` |
+| **Raw ARM64+NEON** (`dist/storagearb_arm64`) | **16,768 B** | 24,000,000 Hz | **1398.57 ms** (1247.45–1674.99) | **1.271 ms** | **6.890** | **1.00x** | `0.000e+00` |
+| **Matched NEON-C** (`clang -O3`) | 33,904 B | 1,000,000,000 Hz | 1722.89 ms (1218.40–1998.72) | 1.566 ms | 5.593 | 1.23x slower | `0.000e+00` |
+| **Matched Scalar-C** (`-O3 -fno-tree-vectorize -fno-slp-vectorize`) | 33,776 B | 1,000,000,000 Hz | 2738.37 ms (2003.50–3053.82) | 2.489 ms | 3.519 | 1.96x slower | ref |
+| **SciPy HiGHS LP** (`linprog(method='highs')`) | — | — | *(11 zones timed)* | 102.745 ms | 0.085 | 80.8x slower | continuous UB |
+| **Python NumPy DP** (Van Herk `S=51`) | — | — | *(11 zones timed)* | 446.629 ms | 0.020 | 351.3x slower | `1.46e-11` (rollout) / `6.91e-11` ($V_0$) |
 
-**Pinned Binary SHA-256 (from `data/benchmark_results.json`):**
-- `dist/storagearb_arm64`: `a45f7d6d4315035842a79637fac75fec519c72482e0506cc52f0ee6bcf89ca21`
+**Pinned Binary SHA-256 Hashes (from `data/benchmark_results.json`):**
+- `dist/storagearb_arm64`: `0e0047c3b2a986328d5aecc65fc03ab325f9eb3784b8ee1b377118942504d6b7`
+- `baselines/c/storagearb_c_simd`: `080bf71a8b27b18d2e7a2e0ea142f86219b4c4b08c022ae2d07c1afd4aac90e4`
+- `baselines/c/storagearb_c`: `d66a6cd93739d8a98911a703f55438a81c6f23b13d37db8e9523da441dbb04e1`
 
 ---
 
@@ -116,56 +123,67 @@ Measured on Apple Silicon (`Darwin arm64`), **7 interleaved round-robin repetiti
 | **GENESE** | $25.73 | **$26.20** | $26.24 | 1.950% | 0.177% | 287.76 | 0.000 |
 | **WEST** | $23.89 | **$24.31** | $24.35 | 1.896% | 0.172% | 273.79 | 0.000 |
 
-### Duration & Degradation Sensitivity (`S=51`, `RTE=85%`)
+### Duration & Degradation Sensitivity (`RTE=85%`, `κ=$5/MWh`)
 
-- **Diminishing marginal value of duration (`LONGIL`, $\kappa=\$5/\text{MWh}$):** `1h` earns `$15.97/kW-yr` (`$15.97/kWh-yr`, `428.9` EFC), `2h` earns `$28.54/kW-yr` (`$14.27/kWh-yr`), `4h` earns `$44.87/kW-yr` (`$11.22/kWh-yr`), `6h` earns `$54.50/kW-yr` (`$9.08/kWh-yr`), and `8h` reaches `$55.66/kW-yr` (`$6.96/kWh-yr`, `202.9` EFC) — hours 6–8 add only `+$1.16/kW-yr` on daily DAM spreads.
-- **Degradation elasticity (`LONGIL`, `4h`):** Raising $\kappa$ from `$0` → `$5` → `$20/MWh` reduces net revenue from `$61.71` → `$44.87` → `$19.79/kW-yr` while cutting annual cycling by **79.2%** (`432.4` → `339.3` → `89.7` EFC).
+To measure marginal duration value without grid-quantization distortion, duration scaling is evaluated at **constant SoC energy spacing $\Delta e = 0.02\text{ MWh}$ (`S = 50·D + 1`: `S = 51, 101, 201, 301, 401`)**, holding effective inverter power uniform (`0.9979 MW` charge / `0.9957 MW` discharge for $D \ge 2\text{ h}$), alongside continuous HiGHS LP and the fixed-`S=51` sweep:
+
+| `LONGIL` Duration | Constant-$\Delta e$ DP (`S`) | Continuous HiGHS LP | Fixed `S=51` Sweep | Fixed-`S=51` Eff. Power ($\hat{P}_c / \hat{P}_d$) |
+|---|---:|---:|---:|---:|
+| **1h** | **$15.97/kW-yr** (`S=51`) | $15.97/kW-yr | $15.97/kW-yr | 0.998 / 0.922 MW |
+| **2h** | **$28.54/kW-yr** (`S=101`) | $28.56/kW-yr | $28.54/kW-yr | 0.998 / 0.996 MW |
+| **4h** | **$45.61/kW-yr** (`S=201`) | $45.68/kW-yr | $44.87/kW-yr | 0.954 / 0.959 MW |
+| **6h** | **$55.27/kW-yr** (`S=301`) | $55.40/kW-yr | $54.50/kW-yr | 0.911 / 0.996 MW |
+| **8h** | **$60.84/kW-yr** (`S=401`) | $61.00/kW-yr | $55.66/kW-yr | 0.868 / 0.885 MW |
+
+- **Unconfounded 6h → 8h marginal duration value (`LONGIL`):** Hours 6–8 add **`+$5.56/kW-yr`** on constant-resolution DP (`$55.27 → $60.84/kW-yr`, `$7.60/kWh-yr`, `224.2` EFC), closely tracking continuous HiGHS **`+$5.60/kW-yr`** (`$55.40 → $61.00/kW-yr`). By contrast, holding `S=51` fixed across durations causes $\Delta e = D/50$ to coarsen with duration, shrinking effective inverter power at `8h` to `0.868 MW` charge / `0.885 MW` discharge and artificially depressing the apparent `6h → 8h` increment to `+$1.16/kW-yr` (`$54.50 → $55.66/kW-yr`). Scaling $S$ proportionally to duration (`S = 50·D + 1`) eliminates this quantization confound.
+- **Degradation elasticity (`LONGIL`, `4h`, `S=51`):** Raising $\kappa$ from `$0` → `$5` → `$20/MWh` reduces net revenue from `$61.71` → `$44.87` → `$19.79/kW-yr` while cutting annual cycling by **79.2%** (`432.4` → `339.3` → `89.7` EFC).
 
 ### Discrete-SoC Grid Convergence (`S = 21, 51, 101, 201`) & Negative-Price LP Pathology
 
-| Case (`D=4h`) | HiGHS LP | HiGHS MILP | `S=21` Gap | `S=51` Gap | `S=101` Gap | `S=201` Gap | LP Sim. Charge+Discharge? |
+| Case (`D=4h`) | HiGHS LP | HiGHS MILP (`gap=0`) | `S=21` Gap | `S=51` Gap | `S=101` Gap | `S=201` Gap | LP Sim. Charge+Discharge? |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `LONGIL`, 85% RTE ($\eta\approx0.922$), $\kappa=\$5$ | $45.6772 | $45.6772 | 3.852% | 1.776% | 0.158% | 0.158% | No (0 hrs) |
 | `N.Y.C.`, 85% RTE ($\eta\approx0.922$), $\kappa=\$5$ | $37.4235 | $37.4235 | 4.037% | 1.879% | 0.169% | 0.169% | No (0 hrs) |
 | `LONGIL`, 81% RTE ($\eta=0.900$), $\kappa=\$5$ | $40.6440 | $40.6440 | 4.378% | 2.302% | 1.134% | 0.324% | No (0 hrs) |
-| `CENTRL`, 85% RTE, $\kappa=\$0$ (7 neg hrs) | **$43.9537** | **$43.9536** | 3.909% | 1.812% | 0.163% | 0.163% | **YES: 1 hr, 0.5878 MWh burned** |
+| `CENTRL`, 85% RTE, $\kappa=\$0$ (7 neg hrs) | **$43.9537** | **$43.9536** | 3.909% | 1.812% | 0.163% | 0.163% | **YES: 1 hr (`0.07274 MWh` excess AC import)** |
 
 **Two methodological insights verified directly in `data/benchmark_results.json`:**
 1. **Lattice Floor-Quantization Effect:** On a uniform SoC grid, $K_c = \lfloor \eta_c P_{\max}/\Delta e \rfloor$ quantizes the effective hourly AC power cap $\hat{P}_c(S) = K_c \Delta e / \eta_c \le P_{\max}$. For irrational $\eta = \sqrt{0.85} \approx 0.921954$, `S=101` (`K_c=23, K_d=27`) and `S=201` (`K_c=46, K_d=54`) hit the exact same effective power caps (`0.99788 MW` charge, `0.99571 MW` discharge), producing an identical `0.1579%` gap; for rational $\eta = 0.90$ (`81%` RTE), doubling `S=101 → 201` unlocks the exact integer multiple `K_c=45` (`1.00000 MW` charge), dropping the gap from `1.1342%` to `0.3242%`.
-2. **Negative-Price Simultaneous Charge/Discharge LP Pathology:** An unconstrained continuous LP allows $b_t > 0$ and $d_t > 0$ in the same hour ($e_{t+1} = e_t$) to "burn" energy through round-trip losses and collect negative-price payments whenever:
+2. **Negative-Price Simultaneous Charge/Discharge LP Pathology:** An unconstrained continuous LP allows $b_t > 0$ and $d_t > 0$ in the same hour to dissipate energy through round-trip losses and collect negative-price payments whenever:
    $$-p_t > \kappa \cdot \frac{1 + \eta_{\text{rt}}}{1 - \eta_{\text{rt}}}$$
-   On real **2025 NYISO `CENTRL` DAM** (`7` negative-price hours down to `-$4.37/MWh`), at $\kappa = \$0/\text{MWh}$ the HiGHS LP triggers simultaneous charge+discharge in **1 hour** (burning `0.5878 MWh` for `+$0.056` unphysical profit above the physical HiGHS MILP). At $\kappa = \$5/\text{MWh}$ and `85%` RTE, the threshold is $p_t < -\$61.67/\text{MWh}$, which does not occur in 2025 NYISO DAM (though it occurs frequently in Real-Time markets, ERCOT West, and CAISO SP15). **Our Bellman DP structurally forbids simultaneous charge/discharge in every regime** because each hour transitions to a single scalar next state $s'$.
+   On real **2025 NYISO `CENTRL` DAM** (`7` negative-price hours down to `-$4.37/MWh`), at $\kappa = \$0/\text{MWh}$ the HiGHS LP triggers simultaneous charge+discharge in **1 hour** (`05/19/2025 14:00`, $p_t = -\$0.77/\text{MWh}$, $b_t = 1.0000\text{ MW}$, $d_t = 0.4122\text{ MW}$). During that hour, SoC *increased* by `+0.47488 MWh` (`2.7659 → 3.2407 MWh`), so total net AC import was `0.58782 MWh` (`0.51508 MWh` pure charging plus **`0.07274 MWh`** of excess simultaneous-operation AC import loss $d_t(\eta_{\text{rt}}^{-1} - 1)$), generating **`+$0.056`** of unphysical profit above the exact physical HiGHS MILP (`$43,953.6232`, `mip_rel_gap=0.0`). At $\kappa = \$5/\text{MWh}$ and `85%` RTE, the simultaneous-burn threshold is $p_t < -\$61.67/\text{MWh}$, which does not occur in 2025 NYISO DAM. **Our Bellman DP structurally forbids simultaneous charge/discharge in every regime** because each hour transitions to a single scalar next state $s'$.
 
 ---
 
 ## Security Guards & Deterministic Exit Codes
 
-All three compiled binaries (`dist/storagearb_arm64`, `NEON-C`, `Scalar-C`) enforce identical fail-closed guards and exit codes (verified exhaustively in `tests/test_suite.py`):
+All three compiled binaries (`dist/storagearb_arm64`, `NEON-C`, `Scalar-C`) copy the validated regular-file input into private anonymous memory (`MAP_PRIVATE | MAP_ANON`) before parsing (preventing external concurrent mutation or `SIGBUS`), perform a TOCTOU-free descriptor aliasing check (`open` without `O_TRUNC` → `fstat64(out_fd)` fail-closed → `(st_dev, st_ino)` comparison → `ftruncate(out_fd, 0)`), and enforce identical fail-closed exit codes **`0..13`** (every code `0..13` asserted individually in `tests/test_suite.py`):
 
 | Exit Code | Constant | Guard Enforced |
 |---:|---|---|
 | `0` | `EXIT_OK` | Valid solve and output write |
 | `1` | `EXIT_USAGE` | `argc != 3` |
 | `2` | `EXIT_OPEN_IN` | Input file open failed |
-| `3` | `EXIT_STAT_IN` | `fstat64` on input failed |
+| `3` | `EXIT_STAT_IN` | `fstat64` failed, input is not a regular file (`!S_ISREG`), or `read` failed |
 | `4` | `EXIT_BAD_MAGIC` | Input magic `!= "SARB0001"` |
-| `5` | `EXIT_BAD_HEADER` | Invalid version/flags/reserved, bounds overflow, or trajectory count mismatch |
-| `6` | `EXIT_SIZE_MISMATCH` | File `< 64 B`, `> 1 GiB`, or `st_size != 64 + 8*num_series*T + 64*num_scenarios` |
-| `7` | `EXIT_NONFINITE` | IEEE-754 `NaN`, `+Inf`, or `-Inf` (`(bits & 0x7FF0000000000000) == 0x7FF0000000000000`) in any price or scenario field |
-| `8` | `EXIT_BAD_SCENARIO` | Invalid `E_max`, `P_max`, `eta_c`, `eta_d`, `kappa`, state indices, or coarse grid with `K_c < 1` / `K_d < 1` |
-| `9` | `EXIT_ALIAS_IO` | Input and output share `(st_dev, st_ino)` (same path or hardlink/symlink) — rejected **before** `O_TRUNC` |
-| `10` | `EXIT_OPEN_OUT` | Output file open/create failed |
-| `11` | `EXIT_MMAP_FAIL` | `mmap` failed |
-| `12` | `EXIT_WRITE_FAIL` | Partial/failed `write` |
+| `5` | `EXIT_BAD_HEADER` | Invalid `version`/`flags`/`reserved`, non-zero `pad[24]` (`40..64`), bounds overflow, or trajectory count mismatch |
+| `6` | `EXIT_SIZE_MISMATCH` | File `< 64 B`, `> 1 GiB`, truncated read, or `st_size != 64 + 8*num_series*T + 64*num_scenarios` |
+| `7` | `EXIT_NONFINITE` | IEEE-754 `NaN`, `+Inf`, or `-Inf` (`0x7FF` mask) in any price, scenario parameter, step scale, or post-compute result |
+| `8` | `EXIT_BAD_SCENARIO` | Invalid `E_max`, `P_max`, `eta_c`, `eta_d`, `kappa`, state indices, scale underflow, or coarse grid with `K_c < 1` / `K_d < 1` |
+| `9` | `EXIT_ALIAS_IO` | Opened output fd shares `(st_dev, st_ino)` with input fd (same path, hardlink, or symlink) — rejected **before** `ftruncate` |
+| `10` | `EXIT_OPEN_OUT` | Output `open(O_WRONLY | O_CREAT)` or `fstat64(out_fd)` failed |
+| `11` | `EXIT_MMAP_FAIL` | `mmap` failed or unified scratch/output buffer exceeds 1 GiB acceptance limit |
+| `12` | `EXIT_WRITE_FAIL` | `ftruncate(out_fd, 0)` or `write` failed |
+| `13` | `EXIT_INFEASIBLE` | Terminal SoC constraint `s_term_min` is unreachable (`s_term_min > s_init + T*K_c`, final `s < s_term_min`, or `V_0 <= -1e200`) |
 
 ---
 
 ## Scope, Limitations & Where We Lose
 
-1. **Perfect-Foresight Price-Taker Upper Bound:** Backward-induction DP over realized 2025 DAM LBMPs assumes perfect foresight over the full 8,760-hour horizon and zero price impact (price-taker). Real merchant batteries face day-ahead/real-time forecast uncertainty and typically capture ~75–85% of perfect-foresight arbitrage value.
-2. **Energy-Only Arbitrage (No Capacity / Ancillary Services):** Revenues reported here reflect Day-Ahead energy arbitrage only. Real NYISO BESS revenue stacks also include Installed Capacity (ICAP, especially lucrative in `N.Y.C.` Zone J and `LONGIL` Zone K), Real-Time 5-minute volatility, and Regulation/Spinning Reserves.
-3. **Discrete-SoC Grid Gap vs Continuous LP/MILP:** Because DP discretizes SoC onto $S$ states, it incurs a small downward floor-quantization gap (`~1.8–2.0%` at `S=51`, `~0.16–0.19%` at `S=101`) relative to continuous-SoC HiGHS MILP/LP. When a single continuous solve with complex multi-asset coupling constraints is needed, HiGHS MILP is strictly more expressive.
-4. **Honest Comparison vs NEON-C:** Our raw Python-emitted ARM64+NEON Mach-O (`815.55 ms`) beats `clang -O3` NEON-C (`932.06 ms`) by `1.14x` on this 2-wide Van Herk kernel because hand-allocated registers eliminate inner-loop stack spills and `bit.16b` avoids extra vector copies. However, NEON-C is far easier to maintain, automatically adapts to future ARMv9/SME targets, and handles arbitrary extensions (e.g., piecewise-linear degradation or state-dependent efficiency curves) with minimal engineering cost; the raw Mach-O emitter is Apple Silicon (`Darwin arm64`) only.
+1. **Perfect-Foresight Price-Taker Upper Bound:** Backward-induction DP over realized 2025 DAM LBMPs assumes perfect foresight over the full 8,760-hour horizon and zero price impact (price-taker). Real merchant batteries operate under forecast uncertainty and realize strictly lower revenues than this perfect-foresight benchmark.
+2. **Energy-Only Arbitrage (No Capacity / Ancillary Services):** Revenues reported here reflect Day-Ahead energy arbitrage only. Real NYISO BESS revenue stacks also include Installed Capacity (ICAP), Real-Time 5-minute volatility, and Regulation/Spinning Reserves.
+3. **Discrete-SoC Grid Gap vs Continuous LP/MILP:** Because DP discretizes SoC onto $S$ states, it incurs a downward floor-quantization gap (`~1.8–2.0%` at `S=51`, `~0.16–0.19%` at `S=101` for `4h`) relative to continuous-SoC HiGHS MILP/LP; comparing durations requires scaling $S$ with duration (constant $\Delta e$) so effective inverter power stays uniform. When a single continuous solve with complex multi-asset coupling constraints is needed, HiGHS MILP is strictly more expressive.
+4. **Honest Comparison vs NEON-C & Direct Syscall ABI Limitation:** Our raw Python-emitted ARM64+NEON Mach-O (`1,398.57 ms`) beats `clang -O3` NEON-C (`1,722.89 ms`) by `1.23x` on this 2-wide Van Herk kernel; this gap is likely driven by hand-allocated registers avoiding the inner-loop stack pointer reloads visible in the `clang` NEON-C disassembly and in-place `bit.16b` updates. However, NEON-C is far easier to maintain, links through `libSystem`, automatically adapts to future ARMv9/SME targets, and handles arbitrary model extensions (e.g., piecewise-linear degradation or state-dependent efficiency curves) cleanly. By contrast, `dist/storagearb_arm64` is Apple Silicon (`Darwin arm64`) only and invokes raw Darwin `svc #0x80` syscalls directly, which Apple does not guarantee as a stable ABI across future macOS versions.
 5. **Single-Core Execution:** All benchmarks run single-threaded on one Apple Silicon core to isolate ISA/microarchitectural efficiency; multi-core batch dispatch across scenarios is trivially embarrassingly parallel on top of this kernel.
 
 ---
@@ -173,11 +191,11 @@ All three compiled binaries (`dist/storagearb_arm64`, `NEON-C`, `Scalar-C`) enfo
 ## Reproduce & Verify
 
 ```bash
-# 1. Read-only SHA-256 verification of all 15 pinned NYISO 2025 data files
+# 1. Read-only SHA-256 & raw-ZIP-to-NPZ verification of all 15 pinned NYISO 2025 files
 python3 scripts/fetch_data.py --verify
 
-# 2. Run all 6 hardened verification gates (binary audit, C builds, exit codes 0..12,
-#    NaN/Inf & aliasing guards, oracle cross-checks, privacy scan, SHA-256 receipts)
+# 2. Run all 6 hardened verification gates (binary audit, C builds, exit codes 0..13,
+#    NaN/Inf & aliasing guards, oracle cross-checks, privacy scan, SHA-256 & README receipts)
 bash scripts/verify.sh
 
 # 3. Re-run the 7-rep interleaved benchmark suite & regenerate charts
@@ -190,18 +208,18 @@ python3 scripts/make_charts.py
 ```text
 storagearb-silicon/
 ├── src/emit_storagearb_arm64.py     # Raw AArch64+NEON Mach-O emitter (zero libc/libm)
-├── dist/storagearb_arm64            # Emitted & ad-hoc signed 16,768 B Apple Silicon binary
+├── dist/storagearb_arm64            # Emitted & ad-hoc signed 16,768 B (16.4 KiB) binary
 ├── baselines/c/
 │   ├── storagearb_c.c               # Matched Scalar-C baseline (-O3 -fno-tree/slp-vectorize)
 │   └── storagearb_c_simd.c          # Matched 2-wide NEON-C baseline (-O3)
 ├── scripts/
 │   ├── fetch_data.py                # NYISO 2025 DAM downloader & fail-closed SHA-256 verifier
-│   ├── io_format.py                 # SARB0001/SARO0001 binary protocol & exit-code constants
+│   ├── io_format.py                 # SARB0001/SARO0001 binary protocol & exit codes 0..13
 │   ├── oracle.py                    # NumPy Van Herk DP, brute-force DP, HiGHS LP & MILP oracles
 │   ├── benchmark.py                 # Interleaved 7-rep benchmark & NYISO empirical analyzer
 │   ├── make_charts.py               # Dark-mode 4-panel chart & header banner generator
 │   └── verify.sh                    # Self-contained 6-gate verification runner
-├── tests/test_suite.py              # Exhaustive exit-code, guard, and oracle test suite
+├── tests/test_suite.py              # Exhaustive exit-code (0..13), guard, and oracle test suite
 ├── data/
 │   ├── manifest.json                # Immutable SHA-256 manifest (12 NYISO zips + 3 derived files)
 │   ├── raw/                         # 12 official NYISO 2025 monthly DAM LBMP ZIP archives

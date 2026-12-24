@@ -6,6 +6,7 @@ number in README.md and every panel in `assets/storagearb_benchmark.png`.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -17,20 +18,20 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List
 
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from io_format import (  # noqa: E402
+from io_format import (
+    ScenarioResult,
     ScenarioSpec,
     compute_step_limits,
     read_output_file,
     write_input_file,
 )
-from oracle import (  # noqa: E402
+from oracle import (
     solve_dp_van_herk,
     solve_highs_lp,
     solve_highs_milp,
@@ -46,6 +47,7 @@ DURATIONS_H = [1.0, 2.0, 4.0, 6.0, 8.0]
 RTES = [0.75, 0.80, 0.85, 0.90]
 KAPPAS = [0.0, 2.5, 5.0, 10.0, 20.0]
 SWEEP_S = 51
+CONST_DE_STATES_PER_HOUR = 50  # delta_e = 0.02 MWh constant across durations (S = 50*D + 1)
 BENCH_REPS = 7
 
 
@@ -60,7 +62,7 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def summarize_ms(vals: List[float]) -> Dict[str, float]:
+def summarize_ms(vals: list[float]) -> dict[str, float | int | list[float]]:
     s = sorted(vals)
     return {
         "reps": len(vals),
@@ -83,10 +85,10 @@ def main() -> int:
     # 1. Build 1,100-scenario full-year NYISO 2025 sweep:
     #    11 zones x 5 durations x 4 efficiencies x 5 degradation costs = 1,100
     #    Ordered by (duration, rte, zone, kappa) so consecutive scenarios share
-    #    (S, K_c, K_d) for maximal 2-wide NEON `.2d` pairing!
+    #    (S, K_c, K_d) for maximal 2-wide NEON `.2d` pairing.
     # -------------------------------------------------------------------------
-    scenarios: List[ScenarioSpec] = []
-    meta: List[Dict] = []
+    scenarios: list[ScenarioSpec] = []
+    meta: list[dict] = []
     for dur in DURATIONS_H:
         for rte in RTES:
             eta = math.sqrt(rte)
@@ -124,11 +126,11 @@ def main() -> int:
         ("scalar_c_o3_novec", SCALAR_C_BIN),
     ]
 
-    kernel_ms: Dict[str, List[float]] = {k: [] for k, _ in binaries}
-    total_ms: Dict[str, List[float]] = {k: [] for k, _ in binaries}
-    wall_ms: Dict[str, List[float]] = {k: [] for k, _ in binaries}
-    cntfrq_seen: Dict[str, int] = {}
-    paired_batches_seen: Dict[str, int] = {}
+    kernel_ms: dict[str, list[float]] = {k: [] for k, _ in binaries}
+    total_ms: dict[str, list[float]] = {k: [] for k, _ in binaries}
+    wall_ms: dict[str, list[float]] = {k: [] for k, _ in binaries}
+    cntfrq_seen: dict[str, int] = {}
+    paired_batches_seen: dict[str, int] = {}
     final_outputs = {}
 
     with tempfile.TemporaryDirectory() as td:
@@ -159,43 +161,36 @@ def main() -> int:
                 if rep == BENCH_REPS - 1:
                     final_outputs[key] = po
 
-        # Verify bit-exact agreement across ALL 1,100 scenarios
+        # Verify bit-exact agreement across ALL 12 fields and ALL 1,100 scenarios
         ref_res = final_outputs["scalar_c_o3_novec"].results
-        max_diffs: Dict[str, Dict[str, float]] = {}
+        field_names = [f.name for f in dataclasses.fields(ScenarioResult)]
+        max_diffs: dict[str, dict[str, float]] = {}
         for key in ("arm64_neon", "neon_c_o3"):
             got_res = final_outputs[key].results
-            max_diffs[key] = {
-                "max_abs_v0_usd": float(
-                    max(abs(a.v0_optimal_usd - b.v0_optimal_usd) for a, b in zip(got_res, ref_res))
-                ),
-                "max_abs_rollout_usd": float(
-                    max(
-                        abs(a.rollout_net_usd - b.rollout_net_usd)
-                        for a, b in zip(got_res, ref_res)
-                    )
-                ),
-                "max_abs_efc": float(
-                    max(
-                        abs(a.equiv_full_cycles - b.equiv_full_cycles)
-                        for a, b in zip(got_res, ref_res)
-                    )
-                ),
-            }
-            assert max_diffs[key]["max_abs_v0_usd"] < 1e-11
-            assert max_diffs[key]["max_abs_rollout_usd"] < 1e-11
+            per_field: dict[str, float] = {}
+            for fn in field_names:
+                md = max(
+                    abs(getattr(a, fn) - getattr(b, fn))
+                    for a, b in zip(got_res, ref_res)
+                )
+                per_field[fn] = float(md)
+                assert md == 0.0, f"{key} vs Scalar-C diff on {fn}: {md}"
+            per_field["max_abs_all_12_fields"] = float(max(per_field.values()))
+            max_diffs[key] = per_field
 
         arm_results = final_outputs["arm64_neon"].results
 
         # ---------------------------------------------------------------------
         # 2. Directly timed Python NumPy DP and SciPy HiGHS LP on 11 NYISO zones
-        #    (D=4h, RTE=85%, kappa=$5/MWh, S=51) for honest single-solve comparison!
+        #    (D=4h, RTE=85%, kappa=$5/MWh, S=51) + S=101 ARM64 valuation table
         # ---------------------------------------------------------------------
-        py_dp_ms: List[float] = []
-        lp_ms: List[float] = []
-        zone_ref_table: List[Dict] = []
+        py_dp_ms: list[float] = []
+        lp_ms: list[float] = []
+        py_dp_max_abs_diff_v0 = 0.0
+        py_dp_max_abs_diff_rollout = 0.0
+        zone_ref_table: list[dict] = []
         eta85 = math.sqrt(0.85)
 
-        # Also run S=101 across all 11 zones via ARM64 binary!
         s101_specs = [
             ScenarioSpec(zi, 101, 0, 0, 4.0, 1.0, eta85, eta85, 5.0, False)
             for zi in range(num_zones)
@@ -216,7 +211,6 @@ def main() -> int:
             lp_res = solve_highs_lp(prices[zi], 4.0, 1.0, eta85, eta85, 5.0)
             lp_ms.append((time.perf_counter() - t0) * 1000.0)
 
-            # Find matching index in 1,100 sweep (dur=4.0, rte=0.85, zi, kap=5.0)
             idx_1100 = (
                 DURATIONS_H.index(4.0) * len(RTES) * num_zones * len(KAPPAS)
                 + RTES.index(0.85) * num_zones * len(KAPPAS)
@@ -224,7 +218,12 @@ def main() -> int:
                 + KAPPAS.index(5.0)
             )
             arm51 = arm_results[idx_1100]
-            assert abs(arm51.rollout_net_usd - py_res.rollout_net_usd) < 1e-8
+            dv0 = abs(arm51.v0_optimal_usd - py_res.v0_optimal_usd)
+            drn = abs(arm51.rollout_net_usd - py_res.rollout_net_usd)
+            py_dp_max_abs_diff_v0 = max(py_dp_max_abs_diff_v0, dv0)
+            py_dp_max_abs_diff_rollout = max(py_dp_max_abs_diff_rollout, drn)
+            assert drn < 1e-10, f"NumPy DP diff {drn} >= 1e-10 on {zname}"
+
             arm101 = s101_po.results[zi]
             zone_ref_table.append(
                 {
@@ -249,8 +248,6 @@ def main() -> int:
 
         # ---------------------------------------------------------------------
         # 3. Grid Convergence Study (S = 21, 51, 101, 201) vs HiGHS LP & MILP
-        #    (a) LONGIL & N.Y.C. at RTE=85% (irrational eta) and RTE=81% (exact 0.90)
-        #    (b) CENTRL at kappa=$0/MWh (real negative-price LP burn pathology!)
         # ---------------------------------------------------------------------
         conv_grids = [21, 51, 101, 201]
         conv_cases = [
@@ -259,7 +256,7 @@ def main() -> int:
             ("LONGIL", 4.0, 0.81, 5.0),
             ("CENTRL", 4.0, 0.85, 0.0),
         ]
-        conv_specs: List[ScenarioSpec] = []
+        conv_specs: list[ScenarioSpec] = []
         for zname, dur, rte, kap in conv_cases:
             zi = zones.index(zname)
             eta = math.sqrt(rte)
@@ -272,13 +269,14 @@ def main() -> int:
         subprocess.run([str(ARM64_BIN), str(conv_in), str(conv_out)], check=True)
         conv_po = read_output_file(conv_out)
 
-        convergence_study: List[Dict] = []
+        convergence_study: list[dict] = []
         ci = 0
         for zname, dur, rte, kap in conv_cases:
             zi = zones.index(zname)
             eta = math.sqrt(rte)
             lp = solve_highs_lp(prices[zi], dur, 1.0, eta, eta, kap)
             milp = solve_highs_milp(prices[zi], dur, 1.0, eta, eta, kap)
+            assert milp["mip_gap"] <= 1e-12
             rows = []
             for S in conv_grids:
                 r = conv_po.results[ci]
@@ -313,17 +311,26 @@ def main() -> int:
                     "kappa_usd_mwh": kap,
                     "highs_lp_rev_kw_yr": round(lp["rev_per_kw_yr"], 4),
                     "highs_milp_rev_kw_yr": round(milp["rev_per_kw_yr"], 4),
+                    "highs_milp_dual_bound_usd": round(milp["mip_dual_bound_usd"], 6),
+                    "highs_milp_gap": float(milp["mip_gap"]),
                     "lp_simultaneous_cd_hours": lp["simultaneous_cd_hours"],
-                    "lp_simultaneous_cd_burned_mwh": round(lp["simultaneous_cd_burned_mwh"], 4),
+                    "lp_simultaneous_cd_net_ac_import_mwh": round(
+                        lp["simultaneous_cd_net_ac_import_mwh"], 5
+                    ),
+                    "lp_simultaneous_cd_excess_import_mwh": round(
+                        lp["simultaneous_cd_excess_import_mwh"], 5
+                    ),
+                    "lp_simultaneous_cd_soc_delta_mwh": round(
+                        lp["simultaneous_cd_soc_delta_mwh"], 5
+                    ),
                     "lp_simultaneous_cd_profit_usd": round(lp["simultaneous_cd_profit_usd"], 4),
-                    "lp_minus_milp_usd": round(lp["net_usd"] - milp["net_usd"], 4),
+                    "lp_minus_milp_usd": round(lp["net_usd"] - milp["net_usd"], 6),
                     "grids": rows,
                 }
             )
 
         # ---------------------------------------------------------------------
-        # 4. Negative-Price Deep-Regime Stress Analysis (real CENTRL prices +
-        #    explicit analytical LP-burn threshold check across kappa=0..20)
+        # 4. Negative-Price Deep-Regime Stress Analysis (real CENTRL prices)
         # ---------------------------------------------------------------------
         centrl_zi = zones.index("CENTRL")
         centrl_p = prices[centrl_zi]
@@ -342,39 +349,78 @@ def main() -> int:
                     "hours_below_threshold": int(np.sum(centrl_p < thresh_p)),
                     "lp_rev_kw_yr": round(lp["rev_per_kw_yr"], 4),
                     "milp_rev_kw_yr": round(milp["rev_per_kw_yr"], 4),
+                    "milp_dual_bound_usd": round(milp["mip_dual_bound_usd"], 6),
+                    "milp_gap": float(milp["mip_gap"]),
                     "lp_sim_cd_hours": lp["simultaneous_cd_hours"],
-                    "lp_sim_cd_burned_mwh": round(lp["simultaneous_cd_burned_mwh"], 4),
-                    "lp_minus_milp_usd": round(lp["net_usd"] - milp["net_usd"], 4),
+                    "lp_sim_cd_net_ac_import_mwh": round(
+                        lp["simultaneous_cd_net_ac_import_mwh"], 5
+                    ),
+                    "lp_sim_cd_excess_import_mwh": round(
+                        lp["simultaneous_cd_excess_import_mwh"], 5
+                    ),
+                    "lp_sim_cd_soc_delta_mwh": round(lp["simultaneous_cd_soc_delta_mwh"], 5),
+                    "lp_minus_milp_usd": round(lp["net_usd"] - milp["net_usd"], 6),
                 }
             )
 
         # ---------------------------------------------------------------------
-        # 5. Extract Duration & Degradation Sensitivity Curves from 1,100 sweep
+        # 5. Unconfounded Duration Sensitivity (constant delta_e = 0.02 MWh,
+        #    S = 50*D + 1) + Continuous HiGHS LP + Fixed-S=51 Quantization Audit
         # ---------------------------------------------------------------------
-        duration_curves: Dict[str, List[Dict]] = {}
-        for zname in ["LONGIL", "CAPITL", "N.Y.C.", "CENTRL", "WEST"]:
-            zi = zones.index(zname)
-            pts = []
-            for dur in DURATIONS_H:
-                idx = (
+        rep_zones = ["LONGIL", "CAPITL", "N.Y.C.", "CENTRL", "WEST"]
+        const_de_specs: list[ScenarioSpec] = []
+        for dur in DURATIONS_H:
+            s_prop = round(CONST_DE_STATES_PER_HOUR * dur) + 1
+            for zname in rep_zones:
+                zi = zones.index(zname)
+                const_de_specs.append(
+                    ScenarioSpec(zi, s_prop, 0, 0, dur, 1.0, eta85, eta85, 5.0, False)
+                )
+        cde_in = td_path / "dur_const_de.bin"
+        cde_out = td_path / "dur_const_de.out"
+        write_input_file(cde_in, prices, const_de_specs)
+        subprocess.run([str(ARM64_BIN), str(cde_in), str(cde_out)], check=True)
+        cde_po = read_output_file(cde_out)
+
+        duration_curves: dict[str, list[dict]] = {z: [] for z in rep_zones}
+        for di, dur in enumerate(DURATIONS_H):
+            s_prop = round(CONST_DE_STATES_PER_HOUR * dur) + 1
+            de_p, kc_p, kd_p = compute_step_limits(s_prop, dur, 1.0, eta85, eta85)
+            pc_p = (kc_p * de_p) / eta85
+            pd_p = kd_p * de_p * eta85
+            de51, kc51, kd51 = compute_step_limits(SWEEP_S, dur, 1.0, eta85, eta85)
+            pc51 = (kc51 * de51) / eta85
+            pd51 = kd51 * de51 * eta85
+            for rzi, zname in enumerate(rep_zones):
+                zi = zones.index(zname)
+                r_cde = cde_po.results[di * len(rep_zones) + rzi]
+                lp_dur = solve_highs_lp(prices[zi], dur, 1.0, eta85, eta85, 5.0)
+                idx_s51 = (
                     DURATIONS_H.index(dur) * len(RTES) * num_zones * len(KAPPAS)
                     + RTES.index(0.85) * num_zones * len(KAPPAS)
                     + zi * len(KAPPAS)
                     + KAPPAS.index(5.0)
                 )
-                r = arm_results[idx]
-                pts.append(
+                r_s51 = arm_results[idx_s51]
+                duration_curves[zname].append(
                     {
                         "duration_h": dur,
-                        "rev_kw_yr": round(r.rev_per_kw_yr, 4),
-                        "rev_per_kwh_yr": round(r.rev_per_kw_yr / dur, 4),
-                        "efc": round(r.equiv_full_cycles, 2),
+                        "S_const_de": s_prop,
+                        "delta_e_mwh": round(de_p, 4),
+                        "eff_P_chg_mw": round(pc_p, 5),
+                        "eff_P_dis_mw": round(pd_p, 5),
+                        "rev_kw_yr": round(r_cde.rev_per_kw_yr, 4),
+                        "rev_per_kwh_yr": round(r_cde.rev_per_kw_yr / dur, 4),
+                        "efc": round(r_cde.equiv_full_cycles, 2),
+                        "highs_lp_rev_kw_yr": round(lp_dur["rev_per_kw_yr"], 4),
+                        "s51_rev_kw_yr": round(r_s51.rev_per_kw_yr, 4),
+                        "s51_eff_P_chg_mw": round(pc51, 5),
+                        "s51_eff_P_dis_mw": round(pd51, 5),
                     }
                 )
-            duration_curves[zname] = pts
 
-        degradation_curves: Dict[str, List[Dict]] = {}
-        for zname in ["LONGIL", "CAPITL", "N.Y.C.", "CENTRL", "WEST"]:
+        degradation_curves: dict[str, list[dict]] = {}
+        for zname in rep_zones:
             zi = zones.index(zname)
             pts = []
             for kap in KAPPAS:
@@ -415,12 +461,18 @@ def main() -> int:
     arm_per_solve = arm_med / 1100.0
 
     receipt = {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "platform": {
             "system": platform.system(),
             "machine": platform.machine(),
             "python_version": platform.python_version(),
+        },
+        "dataset": {
+            "name": "NYISO 2025 DAM Hourly Zonal LBMP",
+            "num_zones": num_zones,
+            "hours_per_zone": T,
+            "total_zone_hours": int(num_zones * T),
         },
         "binaries": {
             "arm64_neon": {
@@ -481,6 +533,8 @@ def main() -> int:
             "python_oracles_11_zone_ref": {
                 "num_solves_timed": 11,
                 "numpy_dp_s51_per_solve_ms": summarize_ms(py_dp_ms),
+                "numpy_dp_s51_max_abs_diff_v0_usd": float(py_dp_max_abs_diff_v0),
+                "numpy_dp_s51_max_abs_diff_rollout_usd": float(py_dp_max_abs_diff_rollout),
                 "scipy_highs_lp_per_solve_ms": summarize_ms(lp_ms),
             },
             "speedups_vs_arm64_kernel": {
@@ -522,7 +576,8 @@ def main() -> int:
         f"ARM64+NEON={arm_med:.2f} ms ({arm_per_solve:.3f} ms/solve) | "
         f"NEON-C={neonc_med:.2f} ms ({neonc_med/arm_med:.2f}x) | "
         f"Scalar-C={scalarc_med:.2f} ms ({scalarc_med/arm_med:.2f}x) | "
-        f"NumPy DP={py_dp_med_per_solve:.1f} ms/solve ({py_dp_med_per_solve/arm_per_solve:.0f}x) | "
+        f"NumPy DP={py_dp_med_per_solve:.1f} ms/solve ({py_dp_med_per_solve/arm_per_solve:.0f}x, "
+        f"max diff={py_dp_max_abs_diff_rollout:.2e}) | "
         f"HiGHS LP={lp_med_per_solve:.1f} ms/solve ({lp_med_per_solve/arm_per_solve:.0f}x)"
     )
     return 0

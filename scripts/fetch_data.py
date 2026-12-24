@@ -2,12 +2,14 @@
 """Fetch and verify real NYISO 2025 Day-Ahead Market (DAM) Hourly Zonal LBMP data.
 
 Default mode is read-only `--verify`, which fails closed if `data/manifest.json`
-is missing, empty, malformed, or has any file size / SHA-256 mismatch.
+is missing, empty, malformed, contains duplicate/missing/unexpected paths, has
+any byte-size or SHA-256 mismatch, or if `data/nyiso_2025_prices.npz` disagrees
+with the raw NYISO monthly ZIP archives.
 
 Pass `--fetch` explicitly to download the 12 official monthly ZIP archives from
-`https://mis.nyiso.com/public/csv/damlbmp/`, parse all 11 NYISO internal load
-zones across full calendar year 2025 (preserving negative prices and repeated
-DST fall-back hours), and write `data/manifest.json`.
+`https://mis.nyiso.com/public/csv/damlbmp/` and derive CSV/NPZ/summary files.
+Existing `data/manifest.json` pins are NEVER silently overwritten unless
+`--update-manifest` is explicitly passed.
 """
 from __future__ import annotations
 
@@ -23,7 +25,6 @@ import zipfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 import numpy as np
 
@@ -56,6 +57,18 @@ NYISO_ZONES = [
 EXPECTED_HOURS = 8760  # Non-leap calendar year 2025 (365 * 24)
 
 
+def expected_manifest_paths() -> set[str]:
+    paths = {f"data/raw/{fname}" for fname in MONTHS}
+    paths.update(
+        {
+            "data/nyiso_2025_lbmp.csv",
+            "data/nyiso_2025_prices.npz",
+            "data/nyiso_2025_summary.json",
+        }
+    )
+    return paths
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -67,13 +80,13 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def verify_manifest() -> int:
-    if not MANIFEST_PATH.is_file():
-        print(f"ERROR: manifest missing: {MANIFEST_PATH}", file=sys.stderr)
+def verify_manifest(manifest_path: Path = MANIFEST_PATH, reparse_zips: bool = True) -> int:
+    if not manifest_path.is_file():
+        print(f"ERROR: manifest missing: {manifest_path}", file=sys.stderr)
         return 1
     try:
-        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
         print(f"ERROR: failed to parse manifest: {exc}", file=sys.stderr)
         return 1
 
@@ -82,22 +95,40 @@ def verify_manifest() -> int:
         print("ERROR: manifest 'files' list is missing or empty", file=sys.stderr)
         return 1
 
-    expected_min = len(MONTHS) + 3  # 12 raw zips + csv + npz + summary
-    if len(files) < expected_min:
+    expected = expected_manifest_paths()
+    seen_paths: set[str] = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            print(f"ERROR: malformed manifest entry: {entry}", file=sys.stderr)
+            return 1
+        rel = entry.get("path")
+        want_sha = entry.get("sha256")
+        want_size = entry.get("bytes")
+        if not isinstance(rel, str) or not rel or not isinstance(want_sha, str) or not want_sha:
+            print(f"ERROR: malformed manifest entry: {entry}", file=sys.stderr)
+            return 1
+        if not isinstance(want_size, int) or want_size <= 0:
+            print(f"ERROR: invalid byte size in manifest entry: {entry}", file=sys.stderr)
+            return 1
+        if rel in seen_paths:
+            print(f"ERROR: duplicate path in manifest: {rel}", file=sys.stderr)
+            return 1
+        seen_paths.add(rel)
+
+    if seen_paths != expected:
+        missing = sorted(expected - seen_paths)
+        extra = sorted(seen_paths - expected)
         print(
-            f"ERROR: manifest has only {len(files)} entries (expected >= {expected_min})",
+            f"ERROR: manifest path set mismatch (missing={missing}, unexpected={extra})",
             file=sys.stderr,
         )
         return 1
 
     checked = 0
     for entry in files:
-        rel = entry.get("path")
-        want_sha = entry.get("sha256")
-        want_size = entry.get("bytes")
-        if not rel or not want_sha or not isinstance(want_size, int) or want_size <= 0:
-            print(f"ERROR: malformed manifest entry: {entry}", file=sys.stderr)
-            return 1
+        rel = entry["path"]
+        want_sha = entry["sha256"]
+        want_size = entry["bytes"]
         full = REPO_ROOT / rel
         if not full.is_file():
             print(f"ERROR: missing pinned file: {rel}", file=sys.stderr)
@@ -118,7 +149,7 @@ def verify_manifest() -> int:
             return 1
         checked += 1
 
-    # Also sanity-check the NPZ matrix dimensions and finiteness
+    # Verify NPZ matrix dimensions, finiteness, and exact match to raw NYISO ZIPs
     arr = np.load(NPZ_OUT, allow_pickle=False)
     zones = [str(z) for z in arr["zones"].tolist()]
     prices = arr["prices"]
@@ -132,16 +163,28 @@ def verify_manifest() -> int:
         print("ERROR: non-finite price found in NPZ", file=sys.stderr)
         return 1
 
+    if reparse_zips:
+        zip_entries = [(fname, RAW_DIR / fname, f"{NYISO_BASE_URL}/{fname}") for fname in MONTHS]
+        ref_ts, reparsed_prices, _ = parse_nyiso_zips(zip_entries)
+        if not np.array_equal(prices, reparsed_prices):
+            print("ERROR: NPZ prices do not match re-parsed raw NYISO ZIPs", file=sys.stderr)
+            return 1
+        npz_ts = [str(t) for t in arr["timestamps"].tolist()]
+        if npz_ts != ref_ts:
+            print("ERROR: NPZ timestamps do not match re-parsed raw NYISO ZIPs", file=sys.stderr)
+            return 1
+
     print(
-        f"OK: verified {checked} pinned files in data/manifest.json "
-        f"({len(NYISO_ZONES)} zones x {EXPECTED_HOURS} hours = {prices.size:,} zone-hours)"
+        f"OK: verified exact {checked} unique pinned files in data/manifest.json "
+        f"({len(NYISO_ZONES)} zones x {EXPECTED_HOURS} hours = {prices.size:,} zone-hours; "
+        f"raw-ZIP-to-NPZ bit-exact)"
     )
     return 0
 
 
-def download_months(force: bool = False) -> List[Tuple[str, Path, str]]:
+def download_months(force: bool = False) -> list[tuple[str, Path, str]]:
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    downloaded: List[Tuple[str, Path, str]] = []
+    downloaded: list[tuple[str, Path, str]] = []
     for fname in MONTHS:
         url = f"{NYISO_BASE_URL}/{fname}"
         dest = RAW_DIR / fname
@@ -165,11 +208,9 @@ def download_months(force: bool = False) -> List[Tuple[str, Path, str]]:
     return downloaded
 
 
-def parse_nyiso_zips(zip_entries: List[Tuple[str, Path, str]]) -> Tuple[List[str], np.ndarray, Dict]:
+def parse_nyiso_zips(zip_entries: list[tuple[str, Path, str]]) -> tuple[list[str], np.ndarray, dict]:
     zone_set = set(NYISO_ZONES)
-    # Preserve exact chronological order across daily CSV files and within each daily CSV
-    # so repeated DST fall-back hours (e.g. 11/02/2025 01:00 appearing twice) are preserved!
-    zone_records: Dict[str, List[Tuple[str, float]]] = {z: [] for z in NYISO_ZONES}
+    zone_records: dict[str, list[tuple[str, float]]] = {z: [] for z in NYISO_ZONES}
     daily_hour_counts: Counter = Counter()
     total_csv_files = 0
 
@@ -180,7 +221,6 @@ def parse_nyiso_zips(zip_entries: List[Tuple[str, Path, str]]) -> Tuple[List[str
                 total_csv_files += 1
                 raw_text = zf.read(cname).decode("utf-8-sig")
                 reader = csv.DictReader(io.StringIO(raw_text))
-                # Track per-day timestamps for CAPITL to verify 23h/24h/25h DST days
                 for row in reader:
                     zone = (row.get("Name") or "").strip()
                     if zone not in zone_set:
@@ -195,7 +235,6 @@ def parse_nyiso_zips(zip_entries: List[Tuple[str, Path, str]]) -> Tuple[List[str
                         day_str = ts.split(" ")[0]
                         daily_hour_counts[day_str] += 1
 
-    # Verify all 11 zones have identical length == 8760 and identical timestamp sequences
     ref_ts = [ts for ts, _ in zone_records[NYISO_ZONES[0]]]
     if len(ref_ts) != EXPECTED_HOURS:
         raise RuntimeError(
@@ -212,18 +251,16 @@ def parse_nyiso_zips(zip_entries: List[Tuple[str, Path, str]]) -> Tuple[List[str
             raise RuntimeError(f"Timestamp sequence mismatch between {NYISO_ZONES[0]} and {z}")
         prices[zi, :] = [v for _, v in recs]
 
-    # Verify DST anomalies explicitly
     dst_23_days = sorted(d for d, c in daily_hour_counts.items() if c == 23)
     dst_25_days = sorted(d for d, c in daily_hour_counts.items() if c == 25)
     other_days = {d: c for d, c in daily_hour_counts.items() if c not in (23, 24, 25)}
     if other_days:
         raise RuntimeError(f"Unexpected daily hour counts: {other_days}")
 
-    # Check repeated timestamp count (fall-back DST hour)
     ts_counts = Counter(ref_ts)
     repeated_ts = sorted(ts for ts, c in ts_counts.items() if c > 1)
 
-    zone_stats: Dict[str, Dict] = {}
+    zone_stats: dict[str, dict] = {}
     for zi, z in enumerate(NYISO_ZONES):
         p = prices[zi]
         neg_mask = p < 0.0
@@ -262,11 +299,10 @@ def parse_nyiso_zips(zip_entries: List[Tuple[str, Path, str]]) -> Tuple[List[str
     return ref_ts, prices, summary
 
 
-def fetch_and_pin(force: bool = False) -> int:
+def fetch_and_pin(force: bool = False, update_manifest: bool = False) -> int:
     zip_entries = download_months(force=force)
     timestamps, prices, summary = parse_nyiso_zips(zip_entries)
 
-    # Write normalized CSV (deterministic LF line endings)
     with CSV_OUT.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")
         writer.writerow(["hour_idx", "timestamp", "zone", "lbmp_usd_mwh"])
@@ -275,7 +311,6 @@ def fetch_and_pin(force: bool = False) -> int:
             for h in range(EXPECTED_HOURS):
                 writer.writerow([h, timestamps[h], z, f"{row_prices[h]:.6f}"])
 
-    # Write NPZ archive (deterministic uncompressed npz)
     np.savez(
         NPZ_OUT,
         zones=np.array(NYISO_ZONES, dtype="<U8"),
@@ -283,12 +318,14 @@ def fetch_and_pin(force: bool = False) -> int:
         prices=prices,
     )
 
-    # Write summary JSON
     SUMMARY_OUT.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
-    # Build immutable manifest
+    if MANIFEST_PATH.is_file() and not update_manifest:
+        print("Existing data/manifest.json preserved (pass --update-manifest to re-pin).")
+        return verify_manifest()
+
     manifest_files = []
-    for fname, zpath, url in zip_entries:
+    for _fname, zpath, url in zip_entries:
         rel = zpath.relative_to(REPO_ROOT).as_posix()
         manifest_files.append(
             {
@@ -318,7 +355,7 @@ def fetch_and_pin(force: bool = False) -> int:
         "schema_version": 1,
         "dataset": "NYISO 2025 Day-Ahead Market (DAM) Hourly Zonal LBMP",
         "source_index_url": "https://mis.nyiso.com/public/P-2Alist.htm",
-        "fetched_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "fetched_utc": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "zones": NYISO_ZONES,
         "hours_per_zone": EXPECTED_HOURS,
         "total_zone_hours": int(prices.size),
@@ -336,21 +373,26 @@ def main() -> int:
         "--verify",
         action="store_true",
         default=True,
-        help="Read-only SHA-256 verification against data/manifest.json (default).",
+        help="Read-only SHA-256 and raw-ZIP-to-NPZ verification against data/manifest.json (default).",
     )
     group.add_argument(
         "--fetch",
         action="store_true",
-        help="Download NYISO 2025 monthly ZIPs, parse, and regenerate data/manifest.json.",
+        help="Download NYISO 2025 monthly ZIPs and derive CSV/NPZ/summary.",
     )
     parser.add_argument(
         "--force",
         action="store_true",
         help="With --fetch, re-download existing raw ZIPs.",
     )
+    parser.add_argument(
+        "--update-manifest",
+        action="store_true",
+        help="With --fetch, explicitly overwrite data/manifest.json with new SHA-256 pins.",
+    )
     args = parser.parse_args()
     if args.fetch:
-        return fetch_and_pin(force=args.force)
+        return fetch_and_pin(force=args.force, update_manifest=args.update_manifest)
     return verify_manifest()
 
 

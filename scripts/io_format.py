@@ -15,7 +15,7 @@ Input File Format (magic = b"SARB0001"):
     28..32 : max_S                 (uint32, 2..4096)
     32..36 : num_traj_scenarios    (uint32, 0..num_scenarios)
     36..40 : reserved              = 0 (uint32)
-    40..64 : pad[24]               = zeros
+    40..64 : pad[24]               = zeros (strictly validated)
 
   Price Matrix:
     num_series * T doubles (row-major: series_idx * T + t)
@@ -68,9 +68,9 @@ Output File Format (magic = b"SARO0001"):
 from __future__ import annotations
 
 import dataclasses
+import math
 import struct
 from pathlib import Path
-from typing import List, Tuple
 
 import numpy as np
 
@@ -96,7 +96,7 @@ RESULT_REC_FMT = "<12d"
 RESULT_REC_SIZE = struct.calcsize(RESULT_REC_FMT)
 assert RESULT_REC_SIZE == 96
 
-# Deterministic exit codes shared across ARM64, NEON-C, and Scalar-C
+# Deterministic exit codes (0..13) shared across ARM64, NEON-C, and Scalar-C
 EXIT_OK = 0
 EXIT_USAGE = 1
 EXIT_OPEN_IN = 2
@@ -110,6 +110,7 @@ EXIT_ALIAS_IO = 9
 EXIT_OPEN_OUT = 10
 EXIT_MMAP_FAIL = 11
 EXIT_WRITE_FAIL = 12
+EXIT_INFEASIBLE = 13
 
 
 @dataclasses.dataclass(frozen=True)
@@ -151,8 +152,8 @@ class ParsedOutput:
     cntfrq_hz: int
     total_ticks: int
     paired_batches: int
-    results: List[ScenarioResult]
-    trajectories: List[np.ndarray]  # Each shape (T, 3): [charge, discharge, soc_after]
+    results: list[ScenarioResult]
+    trajectories: list[np.ndarray]  # Each shape (T, 3): [charge, discharge, soc_after]
 
     @property
     def kernel_ns(self) -> int:
@@ -173,7 +174,7 @@ class ParsedOutput:
 def write_input_file(
     path: Path,
     prices: np.ndarray,
-    scenarios: List[ScenarioSpec],
+    scenarios: list[ScenarioSpec],
 ) -> None:
     prices_f64 = np.ascontiguousarray(prices, dtype="<f8")
     if prices_f64.ndim != 2:
@@ -256,14 +257,14 @@ def read_output_file(path: Path) -> ParsedOutput:
     if len(raw) != expected_size:
         raise ValueError(f"Output size mismatch: got {len(raw)}, expected {expected_size}")
 
-    results: List[ScenarioResult] = []
+    results: list[ScenarioResult] = []
     off = OUTPUT_HEADER_SIZE
     for _ in range(num_scenarios):
         vals = struct.unpack_from(RESULT_REC_FMT, raw, off)
         results.append(ScenarioResult(*vals))
         off += RESULT_REC_SIZE
 
-    trajectories: List[np.ndarray] = []
+    trajectories: list[np.ndarray] = []
     traj_bytes = T * 3 * 8
     for _ in range(num_traj):
         arr = np.frombuffer(raw, dtype="<f8", count=T * 3, offset=off).reshape(T, 3).copy()
@@ -285,12 +286,34 @@ def read_output_file(path: Path) -> ParsedOutput:
 
 def compute_step_limits(
     S: int, E_max: float, P_max: float, eta_c: float, eta_d: float
-) -> Tuple[float, int, int]:
-    """Return (delta_e, K_c, K_d) matching the C and ARM64 kernels exactly."""
-    delta_e = E_max / float(S - 1)
-    # Small relative epsilon avoids floating-point floor loss on exact integer ratios
-    kc = int(np.floor((eta_c * P_max) / delta_e + 1e-12))
-    kd = int(np.floor(P_max / (eta_d * delta_e) + 1e-12))
-    kc = max(0, min(kc, S - 1))
-    kd = max(0, min(kd, S - 1))
+) -> tuple[float, int, int]:
+    """Return (delta_e, K_c, K_d) matching the C and ARM64 kernels exactly.
+
+    Clamps ratios >= (S - 1) before floor/int conversion so extreme finite
+    power-to-energy ratios cannot overflow integer conversion.
+    """
+    sm1 = S - 1
+    delta_e = E_max / float(sm1)
+    if not (delta_e > 0.0 and math.isfinite(delta_e)):
+        raise ValueError(f"Invalid grid spacing delta_e={delta_e}")
+    chg_scale = delta_e / eta_c
+    dis_scale = eta_d * delta_e
+    if not (chg_scale > 0.0 and math.isfinite(chg_scale) and dis_scale > 0.0 and math.isfinite(dis_scale)):
+        raise ValueError("Grid scaling underflowed or overflowed")
+
+    raw_c = (eta_c * P_max) / delta_e + 1e-12
+    raw_d = P_max / dis_scale + 1e-12
+    if not (raw_c >= 1.0):
+        kc = 0
+    elif raw_c >= float(sm1):
+        kc = sm1
+    else:
+        kc = math.floor(raw_c)
+
+    if not (raw_d >= 1.0):
+        kd = 0
+    elif raw_d >= float(sm1):
+        kd = sm1
+    else:
+        kd = math.floor(raw_d)
     return delta_e, kc, kd

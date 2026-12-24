@@ -8,12 +8,14 @@ Dynamic Programming for grid-scale battery energy storage arbitrage using a
 
 Hardened invariants:
 - ZERO libc/libm/libSystem imports (`nm -u` empty with rc=0, `otool -L` empty).
-- NEVER uses platform-reserved `x18`; strict SP vs XZR/WZR separation.
-- Strict IEEE-754 finiteness guard rejecting NaN and +/-Inf (0x7FF mask).
-- Overflow-checked header, file size, scratch mmap, and output mmap bounds.
-- `(st_dev, st_ino)` input==output aliasing guard BEFORE `O_TRUNC`.
-- Live `CNTFRQ_EL0` and `CNTVCT_EL0` (with `isb`) hardware cycle timing.
-- Deterministic exit codes 0..12 matching `scripts/io_format.py`.
+- NEVER uses platform-reserved `x18` or frame-pointer `x29`; strict SP vs XZR/WZR separation.
+- Copies regular-file input into private anonymous memory before validation (no live file mmap).
+- Validates header zero-padding bytes (`40..64`), IEEE-754 finiteness (0x7FF mask) on inputs and
+  post-compute outputs, overflow-safe step-limit clamping, and terminal SoC reachability.
+- TOCTOU-free `(st_dev, st_ino)` aliasing guard: opens output WITHOUT `O_TRUNC`, `fstat64`s the
+  opened fd (fail-closed), compares `(st_dev, st_ino)` against input fd, then `ftruncate(fd, 0)`.
+- Live `CNTFRQ_EL0` and `CNTVCT_EL0` (with `isb`) hardware cycle timing matching C boundaries.
+- Deterministic exit codes 0..13 matching `scripts/io_format.py`.
 """
 from __future__ import annotations
 
@@ -21,20 +23,19 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DIST_BIN = REPO_ROOT / "dist" / "storagearb_arm64"
 
-# General-purpose register validator: NEVER allow x18 (Darwin platform reg) or reg 31
+# General-purpose register validator: NEVER allow x18 (Darwin platform reg), x29 (FP), or reg 31
 def _gp(r: int) -> int:
-    if not (0 <= r <= 30) or r == 18:
-        raise ValueError(f"Invalid GP register x{r} (x18 and reg 31 forbidden)")
+    if not (0 <= r <= 30) or r in (18, 29):
+        raise ValueError(f"Invalid GP register x{r} (x18, x29, and reg 31 forbidden)")
     return r
 
 
 def _gp_or_zr(r: int) -> int:
-    if not (0 <= r <= 31) or r == 18:
+    if not (0 <= r <= 31) or r in (18, 29):
         raise ValueError(f"Invalid GP/ZR register {r}")
     return r
 
@@ -73,9 +74,9 @@ class AArch64Assembler:
     """Minimal, strict, type-checked AArch64 + NEON `.2d` instruction emitter."""
 
     def __init__(self) -> None:
-        self.words: List[int] = []
-        self.labels: Dict[str, int] = {}
-        self.fixups: List[Tuple[int, str, str, int]] = []  # (idx, kind, label, extra)
+        self.words: list[int] = []
+        self.labels: dict[str, int] = {}
+        self.fixups: list[tuple[int, str, str, int]] = []  # (idx, kind, label, extra)
 
     def pc(self) -> int:
         return len(self.words)
@@ -270,6 +271,10 @@ class AArch64Assembler:
     def ldr_w_sp(self, rt: int, byte_off: int) -> None:
         assert byte_off >= 0 and byte_off % 4 == 0 and (byte_off // 4) <= 0xFFF
         self.emit(0xB94003E0 | ((byte_off // 4) << 10) | _gp(rt))
+
+    def ldrh_w_sp(self, rt: int, byte_off: int) -> None:
+        assert byte_off >= 0 and byte_off % 2 == 0 and (byte_off // 2) <= 0xFFF
+        self.emit(0x794003E0 | ((byte_off // 2) << 10) | _gp(rt))
 
     def ldr_x_idx_lsl3(self, rt: int, rn: int, rm: int) -> None:
         self.emit(0xF8607800 | (_gp(rm) << 16) | (_gp(rn) << 5) | _gp(rt))
@@ -482,12 +487,13 @@ OFF_OUT_FD = 504
 
 # Darwin ARM64 syscall numbers
 SYS_EXIT = 1
+SYS_READ = 3
 SYS_WRITE = 4
 SYS_OPEN = 5
 SYS_CLOSE = 6
 SYS_MUNMAP = 73
 SYS_MMAP = 197
-SYS_STAT64 = 338
+SYS_FTRUNCATE = 201
 SYS_FSTAT64 = 339
 
 # Exit codes (matching scripts/io_format.py)
@@ -504,6 +510,7 @@ EXIT_ALIAS_IO = 9
 EXIT_OPEN_OUT = 10
 EXIT_MMAP_FAIL = 11
 EXIT_WRITE_FAIL = 12
+EXIT_INFEASIBLE = 13
 
 
 def emit_program() -> bytes:
@@ -549,11 +556,18 @@ def emit_program() -> bytes:
     a.b_cond("cs", "fail_open_in")
     a.str_x_sp(0, OFF_IN_FD)
 
-    # fstat64(in_fd, &st_in)
+    # fstat64(in_fd, &st_in) and require regular file: (st_mode & S_IFMT) == S_IFREG
     a.add_from_sp(1, OFF_ST_IN)
     a.movz(16, SYS_FSTAT64)
     a.svc80()
     a.b_cond("cs", "fail_stat_in")
+
+    a.ldrh_w_sp(2, OFF_ST_IN + 4)
+    a.movz(3, 0xF000)
+    a.and_reg(2, 2, 3)
+    a.movz(3, 0x8000)
+    a.cmp_reg(2, 3)
+    a.b_cond("ne", "fail_stat_in")
 
     # Check input size: 64 <= st_in.st_size <= 0x40000000 (1 GiB)
     a.ldr_x_sp(2, OFF_ST_IN + 96)
@@ -564,36 +578,36 @@ def emit_program() -> bytes:
     a.cmp_reg(2, 3)
     a.b_cond("gt", "fail_size_mismatch")
 
-    # Input == Output aliasing guard BEFORE O_TRUNC:
-    # stat64(argv[2], &st_out); if C==0 and st_in.st_dev == st_out.st_dev
-    # and st_in.st_ino == st_out.st_ino -> fail_alias_io!
-    a.ldr_x_sp(0, OFF_ARGV2)
-    a.add_from_sp(1, OFF_ST_OUT)
-    a.movz(16, SYS_STAT64)
-    a.svc80()
-    a.b_cond("cs", "alias_ok")  # output does not exist yet -> cannot alias
-    a.ldr_w_sp(2, OFF_ST_IN + 0)
-    a.ldr_w_sp(3, OFF_ST_OUT + 0)
-    a.cmp_w_reg(2, 3)
-    a.b_cond("ne", "alias_ok")
-    a.ldr_x_sp(4, OFF_ST_IN + 8)
-    a.ldr_x_sp(5, OFF_ST_OUT + 8)
-    a.cmp_reg(4, 5)
-    a.b_cond("eq", "fail_alias_io")
-    a.label("alias_ok")
-
-    # mmap(0, in_size, PROT_READ=1, MAP_PRIVATE=2, in_fd, 0)
+    # Copy input into private anonymous memory (MAP_PRIVATE | MAP_ANON) so external
+    # concurrent modification or truncation cannot bypass validation or cause SIGBUS.
+    # Keep in_fd open until after fd-based output aliasing check so inode cannot recycle.
     a.movz(0, 0)
     a.ldr_x_sp(1, OFF_IN_SIZE)
-    a.movz(2, 1)
-    a.movz(3, 2)
-    a.ldr_x_sp(4, OFF_IN_FD)
+    a.movz(2, 3)               # PROT_READ | PROT_WRITE
+    a.movz(3, 0x1002)          # MAP_PRIVATE | MAP_ANON
+    a.movn(4, 0)               # fd = -1
     a.movz(5, 0)
     a.movz(16, SYS_MMAP)
     a.svc80()
     a.b_cond("cs", "fail_mmap")
     a.str_x_sp(0, OFF_IN_PTR)
-    a.mov_reg(19, 0)  # x19 = in_ptr
+    a.mov_reg(19, 0)           # x19 = in_ptr
+
+    a.mov_reg(20, 19)          # dst ptr
+    a.ldr_x_sp(21, OFF_IN_SIZE)  # remaining bytes
+    a.label("read_in_loop")
+    a.cbz(21, "read_in_done")
+    a.ldr_x_sp(0, OFF_IN_FD)
+    a.mov_reg(1, 20)
+    a.mov_reg(2, 21)
+    a.movz(16, SYS_READ)
+    a.svc80()
+    a.b_cond("cs", "fail_stat_in")
+    a.cbz(0, "fail_size_mismatch")
+    a.add_reg(20, 20, 0)
+    a.sub_reg(21, 21, 0)
+    a.b("read_in_loop")
+    a.label("read_in_done")
 
     # =========================================================================
     # Header Validation
@@ -604,13 +618,19 @@ def emit_program() -> bytes:
     a.cmp_reg(1, 2)
     a.b_cond("ne", "fail_bad_magic")
 
-    # version == 1, flags == 0, reserved == 0
+    # version == 1, flags == 0, reserved == 0, pad[24] (bytes 40..64) == 0
     a.ldr_w_uoff(1, 19, 8)
     a.cmp_w_imm(1, 1)
     a.b_cond("ne", "fail_bad_header")
     a.ldr_w_uoff(1, 19, 12)
     a.cbnz(1, "fail_bad_header")
     a.ldr_w_uoff(1, 19, 36)
+    a.cbnz(1, "fail_bad_header")
+    a.ldr_x_uoff(1, 19, 40)
+    a.ldr_x_uoff(2, 19, 48)
+    a.orr_reg(1, 1, 2)
+    a.ldr_x_uoff(2, 19, 56)
+    a.orr_reg(1, 1, 2)
     a.cbnz(1, "fail_bad_header")
 
     # Load header fields (zero-extended 32-bit loads into 64-bit regs)
@@ -671,9 +691,11 @@ def emit_program() -> bytes:
 
     # =========================================================================
     # Strict Finiteness Scan on ALL Prices (rejects NaN and +/-Inf via 0x7FF)
+    # Also tracks exact max_abs_p via sign-cleared IEEE-754 unsigned ordering.
     # =========================================================================
     a.movz(6, 0x7FF0, 48)      # x6 = 0x7FF0000000000000
     a.movz(7, 0)               # idx = 0
+    a.movz(10, 0)              # max_abs_p_bits = 0
     a.label("scan_prices_loop")
     a.cmp_reg(7, 25)
     a.b_cond("ge", "scan_prices_done")
@@ -681,18 +703,24 @@ def emit_program() -> bytes:
     a.and_reg(9, 8, 6)
     a.cmp_reg(9, 6)
     a.b_cond("eq", "fail_nonfinite")
+    a.lsl_imm(9, 8, 1)
+    a.lsr_imm(9, 9, 1)
+    a.cmp_reg(9, 10)
+    a.csel(10, 9, 10, "hi")
     a.add_imm(7, 7, 1)
     a.b("scan_prices_loop")
     a.label("scan_prices_done")
+    a.fmov_d_x(20, 10)         # d20 = max(|p_t|) across all prices
 
     # =========================================================================
-    # Validate ALL Scenarios (Finiteness + Domain + K_c >= 1, K_d >= 1 + traj count)
+    # Validate ALL Scenarios (Finiteness + Domain + Safe K_c/K_d + Reachability)
     # =========================================================================
-    a.mov_f64_const(16, 10, 1.0)    # d16 = 1.0
-    a.mov_f64_const(17, 10, 1e-12)  # d17 = 1e-12
-    a.movz(28, 0)                   # actual_traj_count = 0
-    a.movz(7, 0)                    # scen_idx = 0
-    a.mov_reg(8, 27)                # cur_spec_ptr = scenarios_ptr
+    a.mov_f64_const(16, 10, 1.0)     # d16 = 1.0
+    a.mov_f64_const(17, 10, 1e-12)   # d17 = 1e-12
+    a.mov_f64_const(19, 10, 1000.0)  # d19 = 1000.0
+    a.movz(28, 0)                    # actual_traj_count = 0
+    a.movz(7, 0)                     # scen_idx = 0
+    a.mov_reg(8, 27)                 # cur_spec_ptr = scenarios_ptr
 
     a.label("scan_scen_loop")
     a.cmp_reg(7, 22)
@@ -705,74 +733,145 @@ def emit_program() -> bytes:
         a.cmp_reg(10, 6)
         a.b_cond("eq", "fail_nonfinite")
 
-    # Integer field checks
-    a.ldr_w_uoff(9, 8, 0)   # price_series_idx
+    # Integer field checks (keep x15=s_init, x16=s_term_min for reachability check)
+    a.ldr_w_uoff(9, 8, 0)    # price_series_idx
     a.cmp_reg(9, 20)
     a.b_cond("hs", "fail_bad_scenario")
 
-    a.ldr_w_uoff(10, 8, 4)  # S
+    a.ldr_w_uoff(10, 8, 4)   # S
     a.cmp_imm(10, 2)
     a.b_cond("lo", "fail_bad_scenario")
-    a.cmp_reg(10, 23)       # S <= max_S
+    a.cmp_reg(10, 23)        # S <= max_S
     a.b_cond("hi", "fail_bad_scenario")
 
-    a.ldr_w_uoff(11, 8, 8)  # s_init < S
-    a.cmp_reg(11, 10)
+    a.ldr_w_uoff(15, 8, 8)   # s_init < S
+    a.cmp_reg(15, 10)
     a.b_cond("hs", "fail_bad_scenario")
 
-    a.ldr_w_uoff(12, 8, 12) # s_term_min < S
-    a.cmp_reg(12, 10)
+    a.ldr_w_uoff(16, 8, 12)  # s_term_min < S
+    a.cmp_reg(16, 10)
     a.b_cond("hs", "fail_bad_scenario")
 
-    a.ldr_w_uoff(13, 8, 56) # flags <= 1
+    a.ldr_w_uoff(13, 8, 56)  # flags <= 1
     a.cmp_imm(13, 1)
     a.b_cond("hi", "fail_bad_scenario")
-    a.ldr_w_uoff(14, 8, 60) # pad == 0
+    a.ldr_w_uoff(14, 8, 60)  # pad == 0
     a.cbnz(14, "fail_bad_scenario")
-    a.add_reg(28, 28, 13)   # actual_traj_count += flags
+    a.add_reg(28, 28, 13)    # actual_traj_count += flags
 
     # Domain checks on doubles: E_max > 0, P_max > 0, 0 < eta_c <= 1, 0 < eta_d <= 1, kappa >= 0
-    a.ldr_d_uoff(0, 8, 16)  # E_max
+    a.ldr_d_uoff(0, 8, 16)   # E_max
     a.fcmp_d_zero(0)
     a.b_cond("le", "fail_bad_scenario")
 
-    a.ldr_d_uoff(1, 8, 24)  # P_max
+    a.ldr_d_uoff(1, 8, 24)   # P_max
     a.fcmp_d_zero(1)
     a.b_cond("le", "fail_bad_scenario")
+    # Guard 1000.0 * P_max finiteness (prevents +Inf denominator in rev_per_kw_yr)
+    a.fmul_d(8, 1, 19)
+    a.fmov_x_d(9, 8)
+    a.and_reg(9, 9, 6)
+    a.cmp_reg(9, 6)
+    a.b_cond("eq", "fail_nonfinite")
 
-    a.ldr_d_uoff(2, 8, 32)  # eta_c
+    a.ldr_d_uoff(2, 8, 32)   # eta_c
     a.fcmp_d_zero(2)
     a.b_cond("le", "fail_bad_scenario")
     a.fcmp_d(2, 16)
     a.b_cond("gt", "fail_bad_scenario")
 
-    a.ldr_d_uoff(3, 8, 40)  # eta_d
+    a.ldr_d_uoff(3, 8, 40)   # eta_d
     a.fcmp_d_zero(3)
     a.b_cond("le", "fail_bad_scenario")
     a.fcmp_d(3, 16)
     a.b_cond("gt", "fail_bad_scenario")
 
-    a.ldr_d_uoff(4, 8, 48)  # kappa
+    a.ldr_d_uoff(4, 8, 48)   # kappa
     a.fcmp_d_zero(4)
     a.b_cond("lt", "fail_bad_scenario")
 
-    # Compute delta_e = E_max / (S - 1), K_c, K_d and verify K_c >= 1 and K_d >= 1
-    a.sub_imm(11, 10, 1)    # S - 1
-    a.scvtf_d_x(5, 11)      # (double)(S - 1)
-    a.fdiv_d(5, 0, 5)       # d5 = delta_e
-    a.fmul_d(6, 2, 1)       # eta_c * P_max
-    a.fdiv_d(6, 6, 5)       # (eta_c * P_max) / delta_e
-    a.fadd_d(6, 6, 17)      # + 1e-12
-    a.fcvtms_x_d(12, 6)     # K_c
+    # Compute delta_e, chg_scale, dis_scale and guard underflow/overflow
+    a.sub_imm(11, 10, 1)     # x11 = S - 1
+    a.scvtf_d_x(18, 11)      # d18 = (double)(S - 1)
+    a.fdiv_d(5, 0, 18)       # d5 = delta_e = E_max / (S - 1)
+    a.fcmp_d_zero(5)
+    a.b_cond("le", "fail_bad_scenario")
+    a.fmov_x_d(9, 5)
+    a.and_reg(9, 9, 6)
+    a.cmp_reg(9, 6)
+    a.b_cond("eq", "fail_bad_scenario")
+
+    a.fdiv_d(8, 5, 2)        # d8 = chg_scale = delta_e / eta_c
+    a.fcmp_d_zero(8)
+    a.b_cond("le", "fail_bad_scenario")
+    a.fmov_x_d(9, 8)
+    a.and_reg(9, 9, 6)
+    a.cmp_reg(9, 6)
+    a.b_cond("eq", "fail_bad_scenario")
+
+    a.fmul_d(9, 3, 5)        # d9 = dis_scale = eta_d * delta_e
+    a.fcmp_d_zero(9)
+    a.b_cond("le", "fail_bad_scenario")
+    a.fmov_x_d(14, 9)
+    a.and_reg(14, 14, 6)
+    a.cmp_reg(14, 6)
+    a.b_cond("eq", "fail_bad_scenario")
+
+    # Guard against single-step c_chg*(S-1) or c_dis*(S-1) overflowing to +/-Inf
+    # (which would produce 0*Inf = NaN in A[0]/B[0] during backward induction)
+    a.fadd_d(10, 20, 4)      # max_abs_p + kappa
+    a.fmul_d(11, 10, 8)      # (max_abs_p + kappa) * chg_scale
+    a.fmul_d(11, 11, 18)     # * (S - 1)
+    a.fmov_x_d(14, 11)
+    a.and_reg(14, 14, 6)
+    a.cmp_reg(14, 6)
+    a.b_cond("eq", "fail_nonfinite")
+    a.fmul_d(11, 10, 9)      # (max_abs_p + kappa) * dis_scale
+    a.fmul_d(11, 11, 18)     # * (S - 1)
+    a.fmov_x_d(14, 11)
+    a.and_reg(14, 14, 6)
+    a.cmp_reg(14, 6)
+    a.b_cond("eq", "fail_nonfinite")
+
+    # Overflow-safe K_c: reject raw_c < 1.0 (or NaN); clamp >= (S-1) BEFORE fcvtms
+    a.fmul_d(6, 2, 1)        # eta_c * P_max
+    a.fdiv_d(6, 6, 5)        # (eta_c * P_max) / delta_e
+    a.fadd_d(6, 6, 17)       # + 1e-12
+    a.fcmp_d(6, 16)          # >= 1.0? (lt catches < 1.0 and NaN)
+    a.b_cond("lt", "fail_bad_scenario")
+    a.fcmp_d(6, 18)          # >= (double)(S - 1)?
+    a.b_cond("ge", "sc_kc_clamp")
+    a.fcvtms_x_d(12, 6)
+    a.b("sc_kc_ready")
+    a.label("sc_kc_clamp")
+    a.mov_reg(12, 11)        # K_c = S - 1
+    a.label("sc_kc_ready")
     a.cmp_imm(12, 1)
     a.b_cond("lt", "fail_bad_scenario")
 
-    a.fmul_d(7, 3, 5)       # eta_d * delta_e
-    a.fdiv_d(7, 1, 7)       # P_max / (eta_d * delta_e)
-    a.fadd_d(7, 7, 17)      # + 1e-12
-    a.fcvtms_x_d(13, 7)     # K_d
+    # Overflow-safe K_d: reject raw_d < 1.0 (or NaN); clamp >= (S-1) BEFORE fcvtms
+    a.fdiv_d(7, 1, 9)        # P_max / (eta_d * delta_e)
+    a.fadd_d(7, 7, 17)       # + 1e-12
+    a.fcmp_d(7, 16)
+    a.b_cond("lt", "fail_bad_scenario")
+    a.fcmp_d(7, 18)
+    a.b_cond("ge", "sc_kd_clamp")
+    a.fcvtms_x_d(13, 7)
+    a.b("sc_kd_ready")
+    a.label("sc_kd_clamp")
+    a.mov_reg(13, 11)        # K_d = S - 1
+    a.label("sc_kd_ready")
     a.cmp_imm(13, 1)
     a.b_cond("lt", "fail_bad_scenario")
+
+    # Terminal SoC reachability check: if s_term_min > s_init, require T * K_c >= s_term_min - s_init
+    a.cmp_reg(16, 15)
+    a.b_cond("ls", "sc_feas_ok")
+    a.sub_reg(14, 16, 15)    # needed = s_term_min - s_init
+    a.mul(9, 21, 12)         # max_gain = T * K_c (<= 100000 * 4095)
+    a.cmp_reg(9, 14)
+    a.b_cond("lo", "fail_infeasible")
+    a.label("sc_feas_ok")
 
     a.add_imm(8, 8, 64)
     a.add_imm(7, 7, 1)
@@ -784,19 +883,19 @@ def emit_program() -> bytes:
     a.b_cond("ne", "fail_bad_header")
 
     # =========================================================================
-    # Overflow-Checked Output & Scratch Allocations (anonymous mmap)
+    # Overflow-Checked Output & Scratch Allocations (unified 1 GiB limit -> EXIT_MMAP_FAIL)
     # =========================================================================
     # out_size = 64 + num_scenarios * 96 + num_traj * T * 24
     a.movz(1, 96)
-    a.mul(2, 22, 1)         # num_scenarios * 96
+    a.mul(2, 22, 1)          # num_scenarios * 96
     a.movz(3, 24)
-    a.mul(4, 24, 21)        # num_traj * T
-    a.mul(4, 4, 3)          # num_traj * T * 24
+    a.mul(4, 24, 21)         # num_traj * T
+    a.mul(4, 4, 3)           # num_traj * T * 24
     a.add_imm(5, 2, 64)
-    a.add_reg(5, 5, 4)      # out_size
+    a.add_reg(5, 5, 4)       # out_size
     a.mov_imm64(6, 0x40000000)
     a.cmp_reg(5, 6)
-    a.b_cond("hi", "fail_bad_header")
+    a.b_cond("hi", "fail_mmap")
     a.str_x_sp(5, OFF_OUT_SIZE)
 
     # mmap out_buf
@@ -827,7 +926,7 @@ def emit_program() -> bytes:
     a.add_reg(6, 5, 4)      # total scratch_size
     a.mov_imm64(7, 0x40000000)
     a.cmp_reg(6, 7)
-    a.b_cond("hi", "fail_bad_header")
+    a.b_cond("hi", "fail_mmap")
     a.str_x_sp(6, OFF_SCRATCH_SIZE)
 
     # Save policy0_off in x26, policy1_off in x27 across mmap
@@ -888,20 +987,29 @@ def emit_program() -> bytes:
     a.ldr_d_uoff(5, 21, 48)   # kappa0
 
     a.fdiv_d(6, 1, 0)         # d6 = delta_e0 = E_max0 / (S0 - 1)
-    # K_c0 = clamp(floor((eta_c0 * P_max0) / delta_e0 + 1e-12), 0, S0 - 1)
+    # Overflow-safe K_c0: clamp >= (S0 - 1) BEFORE fcvtms
     a.fmul_d(7, 3, 2)
     a.fdiv_d(7, 7, 6)
     a.fadd_d(7, 7, 16)
+    a.fcmp_d(7, 0)
+    a.b_cond("ge", "b0_kc_clamp")
     a.fcvtms_x_d(13, 7)       # x13 = K_c0
-    a.cmp_reg(13, 27)
-    a.csel(13, 27, 13, "gt")
-    # K_d0 = clamp(floor(P_max0 / (eta_d0 * delta_e0) + 1e-12), 0, S0 - 1)
+    a.b("b0_kc_ready")
+    a.label("b0_kc_clamp")
+    a.mov_reg(13, 27)
+    a.label("b0_kc_ready")
+
+    # Overflow-safe K_d0: clamp >= (S0 - 1) BEFORE fcvtms
     a.fmul_d(8, 4, 6)
     a.fdiv_d(8, 2, 8)
     a.fadd_d(8, 8, 16)
+    a.fcmp_d(8, 0)
+    a.b_cond("ge", "b0_kd_clamp")
     a.fcvtms_x_d(14, 8)       # x14 = K_d0
-    a.cmp_reg(14, 27)
-    a.csel(14, 27, 14, "gt")
+    a.b("b0_kd_ready")
+    a.label("b0_kd_clamp")
+    a.mov_reg(14, 27)
+    a.label("b0_kd_ready")
 
     # Lane 0 parameter vectors:
     # v24.d[0] = kappa0
@@ -939,18 +1047,26 @@ def emit_program() -> bytes:
     a.fmul_d(7, 3, 2)
     a.fdiv_d(7, 7, 6)
     a.fadd_d(7, 7, 16)
+    a.fcmp_d(7, 0)
+    a.b_cond("ge", "b1_kc_clamp")
     a.fcvtms_x_d(3, 7)        # K_c1
-    a.cmp_reg(3, 27)
-    a.csel(3, 27, 3, "gt")
+    a.b("b1_kc_ready")
+    a.label("b1_kc_clamp")
+    a.mov_reg(3, 27)
+    a.label("b1_kc_ready")
     a.cmp_reg(3, 13)
     a.b_cond("ne", "pair_check_done")
 
     a.fmul_d(8, 4, 6)
     a.fdiv_d(8, 2, 8)
     a.fadd_d(8, 8, 16)
+    a.fcmp_d(8, 0)
+    a.b_cond("ge", "b1_kd_clamp")
     a.fcvtms_x_d(4, 8)        # K_d1
-    a.cmp_reg(4, 27)
-    a.csel(4, 27, 4, "gt")
+    a.b("b1_kd_ready")
+    a.label("b1_kd_clamp")
+    a.mov_reg(4, 27)
+    a.label("b1_kd_ready")
     a.cmp_reg(4, 14)
     a.b_cond("ne", "pair_check_done")
 
@@ -972,8 +1088,8 @@ def emit_program() -> bytes:
     # =========================================================================
     # Now: x12 = S, x27 = S-1, x13 = K_c, x14 = K_d, x21 = spec0_ptr, x22 = spec1_ptr
     # Convert K_c -> W_c = K_c + 1 (x13), K_d -> W_d = K_d + 1 (x14)
+    # Keep x29 untouched (Apple frame pointer convention); derive K_d = W_d - 1 from x14.
     a.mov_reg(28, 13)         # x28 = K_c = W_c - 1
-    a.mov_reg(29, 14)         # x29 = K_d = W_d - 1
     a.add_imm(13, 13, 1)      # x13 = W_c
     a.add_imm(14, 14, 1)      # x14 = W_d
 
@@ -1173,7 +1289,7 @@ def emit_program() -> bytes:
 
     # Same for Q_B
     a.cbnz(24, "p2_qb_cmp")
-    a.mov_reg(24, 29)                # rem_d = W_d - 1
+    a.sub_imm(24, 14, 1)             # rem_d = W_d - 1
     a.mov_16b(20, 2)
     a.mov_16b(21, 17)
     a.b("p2_qb_store")
@@ -1219,7 +1335,8 @@ def emit_program() -> bytes:
     a.ldr_q_idx_lsl4(9, 10, 16)      # v9 = idxP_B[s]
     a.cmp_reg(16, 14)                # s >= W_d ?
     a.b_cond("lt", "p3_dis_ready")
-    a.sub_reg(24, 16, 29)            # l = s - (W_d - 1)
+    a.sub_reg(24, 16, 14)            # l = s - W_d
+    a.add_imm(24, 24, 1)             # l = s - (W_d - 1)
     a.ldr_q_idx_lsl4(10, 7, 24)      # v10 = Q_B[l]
     a.ldr_q_idx_lsl4(11, 11, 24)     # v11 = idxQ_B[l]
     a.fcmge_2d(12, 10, 8)            # mask = (Q_B[l] >= P_B[s]) (smaller idx Q_B wins ties)
@@ -1304,7 +1421,8 @@ def emit_program() -> bytes:
     a.b("batch_loop")
 
     # =========================================================================
-    # All Batches Complete: Stop Timers, Populate Output Header, Write File
+    # All Batches Complete: Stop Timers (matching C boundary), Populate Header,
+    # TOCTOU-Free Output Open -> fstat64 -> Alias Check -> ftruncate -> Write
     # =========================================================================
     a.label("batch_done")
     a.isb()
@@ -1334,23 +1452,46 @@ def emit_program() -> bytes:
     a.ldr_x_sp(4, OFF_CNTFRQ)
     a.str_x_uoff(4, 19, 40)             # cntfrq_hz
 
-    a.isb()
-    a.mrs_cntvct(5)
+    # total_t1 == kernel_t1 (excludes output header & write, matching Scalar-C / NEON-C)
     a.ldr_x_sp(6, OFF_TOTAL_T0)
-    a.sub_reg(5, 5, 6)
+    a.sub_reg(5, 1, 6)
     a.str_x_uoff(5, 19, 48)             # total_ticks
 
     a.ldr_x_sp(7, OFF_PAIRED_BATCHES)
     a.str_x_uoff(7, 19, 56)             # paired_batches
 
-    # open(argv[2], O_WRONLY|O_CREAT|O_TRUNC = 0x601, 0644 = 0x1A4)
+    # TOCTOU-free output open: open(argv[2], O_WRONLY|O_CREAT = 0x201, 0644 = 0x1A4) WITHOUT O_TRUNC
     a.ldr_x_sp(0, OFF_ARGV2)
-    a.movz(1, 0x0601)
+    a.movz(1, 0x0201)
     a.movz(2, 0x01A4)
     a.movz(16, SYS_OPEN)
     a.svc80()
     a.b_cond("cs", "fail_open_out")
     a.str_x_sp(0, OFF_OUT_FD)
+
+    # fstat64(out_fd, &st_out) — fail closed on error!
+    a.add_from_sp(1, OFF_ST_OUT)
+    a.movz(16, SYS_FSTAT64)
+    a.svc80()
+    a.b_cond("cs", "fail_open_out_close")
+
+    # Compare (st_in.st_dev, st_in.st_ino) vs (st_out.st_dev, st_out.st_ino) BEFORE ftruncate
+    a.ldr_w_sp(2, OFF_ST_IN + 0)
+    a.ldr_w_sp(3, OFF_ST_OUT + 0)
+    a.cmp_w_reg(2, 3)
+    a.b_cond("ne", "out_alias_ok")
+    a.ldr_x_sp(4, OFF_ST_IN + 8)
+    a.ldr_x_sp(5, OFF_ST_OUT + 8)
+    a.cmp_reg(4, 5)
+    a.b_cond("eq", "fail_alias_io_close")
+    a.label("out_alias_ok")
+
+    # Verified distinct inode -> safe to ftruncate(out_fd, 0)
+    a.ldr_x_sp(0, OFF_OUT_FD)
+    a.movz(1, 0)
+    a.movz(16, SYS_FTRUNCATE)
+    a.svc80()
+    a.b_cond("cs", "fail_write_close")
 
     # Loop write(out_fd, ptr, rem) until all out_size bytes written
     a.ldr_x_sp(20, OFF_OUT_PTR)
@@ -1362,8 +1503,8 @@ def emit_program() -> bytes:
     a.mov_reg(2, 21)
     a.movz(16, SYS_WRITE)
     a.svc80()
-    a.b_cond("cs", "fail_write")
-    a.cbz(0, "fail_write")
+    a.b_cond("cs", "fail_write_close")
+    a.cbz(0, "fail_write_close")
     a.add_reg(20, 20, 0)
     a.sub_reg(21, 21, 0)
     a.b("write_loop")
@@ -1379,6 +1520,25 @@ def emit_program() -> bytes:
 
     # Exit 0
     exit_with(EXIT_OK)
+
+    # Close out_fd cleanly on post-open error paths
+    a.label("fail_open_out_close")
+    a.ldr_x_sp(0, OFF_OUT_FD)
+    a.movz(16, SYS_CLOSE)
+    a.svc80()
+    a.b("fail_open_out")
+
+    a.label("fail_alias_io_close")
+    a.ldr_x_sp(0, OFF_OUT_FD)
+    a.movz(16, SYS_CLOSE)
+    a.svc80()
+    a.b("fail_alias_io")
+
+    a.label("fail_write_close")
+    a.ldr_x_sp(0, OFF_OUT_FD)
+    a.movz(16, SYS_CLOSE)
+    a.svc80()
+    a.b("fail_write")
 
     # =========================================================================
     # Helper: rollout_one(x0=scen_idx, x1=lane(0|1), x2=policy_base, x3=V0_ptr)
@@ -1558,6 +1718,28 @@ def emit_program() -> bytes:
     a.str_d_uoff(17, 14, 72)  # neg_price_share
     a.str_d_uoff(18, 14, 80)  # final_soc_mwh
     a.str_d_uoff(19, 14, 88)  # rev_per_kw_yr
+
+    # Post-compute finiteness check on all 12 result doubles (rejects NaN/±Inf)
+    a.movz(15, 0x7FF0, 48)    # 0x7FF0000000000000
+    a.movz(16, 0)             # k = 0
+    a.label("ro_fin_loop")
+    a.cmp_imm(16, 12)
+    a.b_cond("ge", "ro_fin_done")
+    a.ldr_x_idx_lsl3(17, 14, 16)
+    a.and_reg(17, 17, 15)
+    a.cmp_reg(17, 15)
+    a.b_cond("eq", "fail_nonfinite")
+    a.add_imm(16, 16, 1)
+    a.b("ro_fin_loop")
+    a.label("ro_fin_done")
+
+    # Defense-in-depth terminal feasibility check: final s < s_term_min or v0 <= -1e200
+    a.ldr_w_uoff(15, 4, 12)   # s_term_min
+    a.cmp_reg(8, 15)
+    a.b_cond("lo", "fail_infeasible")
+    a.mov_f64_const(20, 15, -1e200)
+    a.fcmp_d(8, 20)
+    a.b_cond("le", "fail_infeasible")
     a.ret()
 
     # =========================================================================
@@ -1576,6 +1758,7 @@ def emit_program() -> bytes:
         ("fail_open_out", EXIT_OPEN_OUT),
         ("fail_mmap", EXIT_MMAP_FAIL),
         ("fail_write", EXIT_WRITE_FAIL),
+        ("fail_infeasible", EXIT_INFEASIBLE),
     ]:
         a.label(name)
         exit_with(code)

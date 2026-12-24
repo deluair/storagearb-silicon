@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate dark-mode publication charts & clean header banner from data/benchmark_results.json.
 
-ZERO hardcoded benchmark values: every single plotted number and label is read
-directly from `data/benchmark_results.json`.
+ZERO hardcoded benchmark values: every single plotted number, tick, binary size,
+and label is read directly from `data/benchmark_results.json`.
 """
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from pathlib import Path
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl-storagearb-cache")
 
-import matplotlib  # noqa: E402
+import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_JSON = REPO_ROOT / "data" / "benchmark_results.json"
@@ -53,9 +53,10 @@ def make_benchmark_figure(data: dict) -> None:
         }
     )
 
-    fig, axes = plt.subplots(2, 2, figsize=(15.5, 10.5), dpi=180)
+    fig, axes = plt.subplots(2, 2, figsize=(15.8, 10.6), dpi=180)
     fig.patch.set_facecolor(BG)
 
+    b_info = data["binaries"]["arm64_neon"]
     sweep = data["sweep_benchmark_1100"]
     arm = sweep["arm64_neon"]
     neonc = sweep["neon_c_o3"]
@@ -63,13 +64,16 @@ def make_benchmark_figure(data: dict) -> None:
     py_dp = sweep["python_oracles_11_zone_ref"]["numpy_dp_s51_per_solve_ms"]
     highs = sweep["python_oracles_11_zone_ref"]["scipy_highs_lp_per_solve_ms"]
     spd = sweep["speedups_vs_arm64_kernel"]
+    bin_kib = b_info["bytes"] / 1024.0
+    sweep_s = sweep["S"]
+    hours_yr = sweep["hours_per_scenario"]
 
     # -------------------------------------------------------------------------
     # Panel A: Per-Solve Latency (log scale) across all 5 implementations
     # -------------------------------------------------------------------------
     ax = axes[0, 0]
     labels = [
-        "Raw ARM64+NEON\n(16.4 KB Mach-O)",
+        f"Raw ARM64+NEON\n({bin_kib:.1f} KiB Mach-O)",
         "NEON-C\n(clang -O3)",
         "Scalar-C\n(-O3 no-vec)",
         "SciPy HiGHS\n(Continuous LP)",
@@ -89,10 +93,16 @@ def make_benchmark_figure(data: dict) -> None:
     ax.set_yticks(y_pos)
     ax.set_yticklabels(labels, fontsize=9.5, color=TEXT)
     ax.invert_yaxis()
-    ax.set_xlabel("Median Time per Full-Year (8,760h) Solve (ms, log scale)", fontsize=9.5)
-    ax.set_title("A. Full-Year (8,760h, S=51) Storage DP Latency", fontsize=11.5, fontweight="bold", pad=10)
+    ax.set_xlabel(f"Median Time per Full-Year ({hours_yr:,}h) Solve (ms, log scale)", fontsize=9.5)
+    ax.set_title(
+        f"A. Full-Year ({hours_yr:,}h, S={sweep_s}) Storage DP Latency",
+        fontsize=11.5,
+        fontweight="bold",
+        pad=10,
+    )
     ax.grid(axis="x", alpha=0.5)
-    ax.set_xlim(min(vals) * 0.55, max(vals) * 5.2)
+    # Ample right margin in log-space so the longest annotation stays cleanly inside the frame
+    ax.set_xlim(min(vals) * 0.55, max(vals) * 38.0)
     ratios = [
         "1.00x (baseline)",
         f"{spd['vs_neon_c_o3']:.2f}x slower",
@@ -102,12 +112,12 @@ def make_benchmark_figure(data: dict) -> None:
     ]
     for bar, v, r_txt in zip(bars, vals, ratios):
         ax.text(
-            v * 1.15,
+            v * 1.18,
             bar.get_y() + bar.get_height() / 2,
             f"{v:.3f} ms  ({r_txt})" if v < 10 else f"{v:.1f} ms  ({r_txt})",
             va="center",
             ha="left",
-            fontsize=8.8,
+            fontsize=8.6,
             color=TEXT,
             fontweight="bold" if v == vals[0] else "normal",
         )
@@ -116,7 +126,11 @@ def make_benchmark_figure(data: dict) -> None:
     # Panel B: All 11 NYISO 2025 Zones (4h, 85% RTE, kappa=$5/MWh)
     # -------------------------------------------------------------------------
     ax = axes[0, 1]
-    zrows = sorted(data["nyiso_2025_zones_4h_85rte_k5"], key=lambda r: r["dp_s101_rev_kw_yr"], reverse=True)
+    zrows = sorted(
+        data["nyiso_2025_zones_4h_85rte_k5"],
+        key=lambda r: r["dp_s101_rev_kw_yr"],
+        reverse=True,
+    )
     znames = [r["zone"] for r in zrows]
     dp101 = [r["dp_s101_rev_kw_yr"] for r in zrows]
     lpv = [r["highs_lp_rev_kw_yr"] for r in zrows]
@@ -127,7 +141,12 @@ def make_benchmark_figure(data: dict) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(znames, rotation=32, ha="right", fontsize=8.8, color=TEXT)
     ax.set_ylabel("Annual Net Arbitrage Revenue ($/kW-yr)", fontsize=9.5)
-    ax.set_title("B. NYISO 2025 DAM Arbitrage by Zone (4h, 85% RTE, κ=$5/MWh)", fontsize=11.5, fontweight="bold", pad=10)
+    ax.set_title(
+        "B. NYISO 2025 DAM Arbitrage by Zone (4h, 85% RTE, κ=$5/MWh)",
+        fontsize=11.5,
+        fontweight="bold",
+        pad=10,
+    )
     ax.grid(axis="y", alpha=0.5)
     ax.legend(frameon=True, facecolor=BG, edgecolor=GRID, fontsize=8.8, loc="upper right")
     for xi, val in zip(x, dp101):
@@ -135,26 +154,36 @@ def make_benchmark_figure(data: dict) -> None:
     ax.set_ylim(0, max(lpv) * 1.18)
 
     # -------------------------------------------------------------------------
-    # Panel C: Duration & Degradation Sensitivity (5 Representative NYISO Zones)
+    # Panel C: Unconfounded Duration Scaling (constant Δe = 0.02 MWh, S = 50*D+1)
     # -------------------------------------------------------------------------
     ax = axes[1, 0]
     dur_curves = data["duration_curves_85rte_k5"]
     z_palette = {"LONGIL": CYAN, "CAPITL": EMERALD, "N.Y.C.": AMBER, "CENTRL": VIOLET, "WEST": ROSE}
+    ds_ticks: list[float] = []
+    de_val = 0.0
     for zname, col in z_palette.items():
         pts = dur_curves[zname]
         ds = [p["duration_h"] for p in pts]
         revs = [p["rev_kw_yr"] for p in pts]
+        if not ds_ticks:
+            ds_ticks = ds
+            de_val = pts[0]["delta_e_mwh"]
         ax.plot(ds, revs, marker="o", linewidth=2.2, markersize=5.5, color=col, label=zname)
-    ax.set_xticks([1, 2, 4, 6, 8])
-    ax.set_xticklabels(["1h", "2h", "4h", "6h", "8h"], color=TEXT)
+    ax.set_xticks(ds_ticks)
+    ax.set_xticklabels([f"{int(d)}h" for d in ds_ticks], color=TEXT)
     ax.set_xlabel("Battery Energy Duration (E_max / P_max)", fontsize=9.5)
     ax.set_ylabel("Annual Net Arbitrage Revenue ($/kW-yr)", fontsize=9.5)
-    ax.set_title("C. Storage Duration Scaling (85% RTE, κ=$5/MWh, S=51)", fontsize=11.5, fontweight="bold", pad=10)
+    ax.set_title(
+        f"C. Storage Duration Scaling (85% RTE, κ=$5/MWh, Δe={de_val:.2f} MWh)",
+        fontsize=11.5,
+        fontweight="bold",
+        pad=10,
+    )
     ax.grid(True, alpha=0.5)
     ax.legend(frameon=True, facecolor=BG, edgecolor=GRID, fontsize=8.8, loc="upper left")
 
     # -------------------------------------------------------------------------
-    # Panel D: Discrete-SoC Grid Convergence (S=21..201) vs HiGHS MILP/LP
+    # Panel D: Discrete-SoC Grid Convergence vs HiGHS MILP/LP
     # -------------------------------------------------------------------------
     ax = axes[1, 1]
     conv_styles = [
@@ -163,6 +192,7 @@ def make_benchmark_figure(data: dict) -> None:
         ("LONGIL", 0.81, 5.0, EMERALD, "^--", "LONGIL (81% RTE, η=0.90 rational)"),
         ("CENTRL", 0.85, 0.0, ROSE, "D:", "CENTRL (85% RTE, κ=$0, neg-price)"),
     ]
+    ss_ticks: list[int] = []
     for zname, rte, kap, col, style, lbl in conv_styles:
         case = next(
             c
@@ -171,22 +201,30 @@ def make_benchmark_figure(data: dict) -> None:
         )
         ss = [g["S"] for g in case["grids"]]
         gaps = [g["gap_vs_milp_pct"] for g in case["grids"]]
+        if not ss_ticks:
+            ss_ticks = ss
         ax.plot(ss, gaps, style, color=col, linewidth=2.1, markersize=6, label=lbl)
-    ax.set_xticks([21, 51, 101, 201])
-    ax.set_xticklabels(["21", "51", "101", "201"], color=TEXT)
+    ax.set_xticks(ss_ticks)
+    ax.set_xticklabels([str(s) for s in ss_ticks], color=TEXT)
     ax.set_xlabel("Discrete SoC Grid States (S)", fontsize=9.5)
     ax.set_ylabel("Discretization Gap vs Continuous HiGHS MILP (%)", fontsize=9.5)
-    ax.set_title("D. Bellman DP Grid Convergence & Floor-Quantization Effect", fontsize=11.5, fontweight="bold", pad=10)
+    ax.set_title(
+        "D. Bellman DP Grid Convergence & Floor-Quantization Effect",
+        fontsize=11.5,
+        fontweight="bold",
+        pad=10,
+    )
     ax.grid(True, alpha=0.5)
     ax.legend(frameon=True, facecolor=BG, edgecolor=GRID, fontsize=8.4, loc="upper right")
 
-    b_info = data["binaries"]["arm64_neon"]
+    total_m = sweep["total_zone_hours"] / 1e6
     fig.suptitle(
-        f"storagearb-silicon — NYISO 2025 DAM Battery Storage Arbitrage (1,100 Full-Year Solves = 9.64M Zone-Hours)\n"
-        f"Raw ARM64+NEON ({b_info['bytes']:,} B, {b_info['neon_2d_opcodes']} .2d opcodes): "
+        f"storagearb-silicon — NYISO 2025 DAM Battery Storage Arbitrage "
+        f"({sweep['num_scenarios']:,} Full-Year Solves = {total_m:.2f}M Zone-Hours)\n"
+        f"Raw ARM64+NEON ({b_info['bytes']:,} B = {bin_kib:.1f} KiB, {b_info['neon_2d_opcodes']} .2d opcodes): "
         f"{arm['kernel']['median_ms']:.1f} ms median ({arm['million_zone_hours_per_sec']:.2f}M zone-hr/s)  |  "
         f"{spd['vs_neon_c_o3']:.2f}x vs NEON-C  |  {spd['vs_scalar_c_o3_novec']:.2f}x vs Scalar-C",
-        fontsize=12.5,
+        fontsize=12.2,
         fontweight="bold",
         color=TEXT,
         y=0.985,
@@ -201,6 +239,7 @@ def make_benchmark_figure(data: dict) -> None:
 def make_header_banner(data: dict) -> None:
     """Create a clean, crisp dark-mode banner (NO premature 'AUDITED' text)."""
     b_info = data["binaries"]["arm64_neon"]
+    ds_info = data["dataset"]
     sweep = data["sweep_benchmark_1100"]
     arm = sweep["arm64_neon"]
     spd = sweep["speedups_vs_arm64_kernel"]
@@ -213,15 +252,13 @@ def make_header_banner(data: dict) -> None:
     ax.set_ylim(0, 33)
     ax.axis("off")
 
-    # Subtle background grid & decorative NYISO LBMP price silhouette
     for gx in range(4, 100, 6):
         ax.axvline(gx, color="#152038", linewidth=0.6, zorder=0)
     for gy in range(3, 33, 5):
         ax.axhline(gy, color="#152038", linewidth=0.6, zorder=0)
 
-    # Decorative real 2025 NYISO LONGIL weekly price wave on right side
     npz = np.load(REPO_ROOT / "data" / "nyiso_2025_prices.npz", allow_pickle=False)
-    longil = npz["prices"][5, 4200:4368]  # 7 days in summer 2025
+    longil = npz["prices"][5, 4200:4368]
     xs = np.linspace(65, 96, len(longil))
     norm_p = (longil - longil.min()) / (longil.max() - longil.min() + 1e-9)
     ys = 6.0 + norm_p * 18.0
@@ -237,10 +274,8 @@ def make_header_banner(data: dict) -> None:
         va="center",
     )
 
-    # Accent bar
     ax.plot([4, 4], [6.0, 27.0], color=CYAN, linewidth=4.0, solid_capstyle="round")
 
-    # Title & subtitle
     ax.text(
         6.5,
         24.2,
@@ -253,13 +288,13 @@ def make_header_banner(data: dict) -> None:
     ax.text(
         6.5,
         19.0,
-        "Grid-Scale Battery Storage Arbitrage via Exact Bellman DP\nRaw Apple Silicon AArch64 + NEON Mach-O  •  Zero libc/libm",
+        "Grid-Scale Battery Storage Arbitrage via Exact Bellman DP\n"
+        "Raw Apple Silicon AArch64 + NEON Mach-O  •  Zero libc/libm",
         color="#CBD5E1",
         fontsize=11.5,
         linespacing=1.45,
     )
 
-    # Bellman equation pill
     ax.text(
         6.5,
         12.4,
@@ -268,12 +303,15 @@ def make_header_banner(data: dict) -> None:
         fontsize=12.5,
     )
 
-    # Bottom real-metrics strip (strictly from benchmark_results.json, NO 'AUDITED' text)
     pills = [
-        (6.5, f"{b_info['bytes']:,} B Mach-O", "Zero dylib imports"),
-        (20.0, f"{arm['kernel']['median_ms']:.0f} ms / 1,100 yrs", f"{arm['ms_per_full_year_solve']:.2f} ms/solve"),
-        (35.5, f"{spd['vs_neon_c_o3']:.2f}x vs NEON-C", f"{spd['vs_scalar_c_o3_novec']:.2f}x vs Scalar-C"),
-        (49.5, "96,360 zone-hrs", "NYISO 2025 DAM"),
+        (6.5, f"{b_info['bytes']:,} B Mach-O", f"{b_info['bytes']/1024:.1f} KiB, zero dylibs"),
+        (
+            20.5,
+            f"{arm['kernel']['median_ms']:.0f} ms / {sweep['num_scenarios']:,} yrs",
+            f"{arm['ms_per_full_year_solve']:.2f} ms/solve",
+        ),
+        (36.0, f"{spd['vs_neon_c_o3']:.2f}x vs NEON-C", f"{spd['vs_scalar_c_o3_novec']:.2f}x vs Scalar-C"),
+        (50.0, f"{ds_info['total_zone_hours']:,} zone-hrs", "NYISO 2025 DAM"),
     ]
     for px, top, sub in pills:
         ax.text(px, 7.6, top, color=EMERALD if px == 6.5 else TEXT, fontsize=10.2, fontweight="bold")

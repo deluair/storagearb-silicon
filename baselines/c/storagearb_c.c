@@ -2,10 +2,12 @@
  * Matched Scalar-C baseline for Grid-Scale Battery Storage Arbitrage DP.
  * Compiled with: clang -O3 -fno-tree-vectorize -fno-slp-vectorize
  *
- * Implements the exact same SARB0001/SARO0001 binary protocol, validation
- * guards, exit codes (0..12), CNTVCT_EL0/CNTFRQ_EL0 timer boundaries (with
- * portable #if defined(__aarch64__) guard), and separable Van Herk O(T*S)
- * Bellman backward-induction DP as `dist/storagearb_arm64`.
+ * Implements the exact same SARB0001/SARO0001 binary protocol, private input
+ * snapshot, TOCTOU-free fd aliasing guard (open without O_TRUNC -> fstat ->
+ * compare -> ftruncate), validation guards, exit codes (0..13), unified 1 GiB
+ * scratch budget, CNTVCT_EL0/CNTFRQ_EL0 timer boundaries (with portable
+ * #if defined(__aarch64__) guard), and separable Van Herk O(T*S) Bellman
+ * backward-induction DP as `dist/storagearb_arm64`.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -32,7 +34,8 @@ enum {
     EXIT_ALIAS_IO = 9,
     EXIT_OPEN_OUT = 10,
     EXIT_MMAP_FAIL = 11,
-    EXIT_WRITE_FAIL = 12
+    EXIT_WRITE_FAIL = 12,
+    EXIT_INFEASIBLE = 13
 };
 
 typedef struct __attribute__((packed)) {
@@ -123,6 +126,30 @@ static inline int is_finite_f64(double x) {
     return is_finite_bits(bits);
 }
 
+/* Overflow-safe step-limit computation: clamps >= (S-1) BEFORE (int64_t)floor(). */
+static inline int compute_clamped_step(double raw, int64_t sm1, int64_t *out_k) {
+    if (!(raw >= 1.0)) {
+        return 0;
+    }
+    if (raw >= (double)sm1) {
+        *out_k = sm1;
+        return 1;
+    }
+    *out_k = (int64_t)floor(raw);
+    return (*out_k >= 1);
+}
+
+static inline int result_all_finite(const ResultRec *rr) {
+    double vals[12];
+    memcpy(vals, rr, sizeof(vals));
+    for (int k = 0; k < 12; ++k) {
+        if (!is_finite_f64(vals[k])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         return EXIT_USAGE;
@@ -138,7 +165,7 @@ int main(int argc, char **argv) {
         return EXIT_OPEN_IN;
     }
     struct stat st_in;
-    if (fstat(in_fd, &st_in) != 0) {
+    if (fstat(in_fd, &st_in) != 0 || !S_ISREG(st_in.st_mode)) {
         close(in_fd);
         return EXIT_STAT_IN;
     }
@@ -147,28 +174,45 @@ int main(int argc, char **argv) {
         return EXIT_SIZE_MISMATCH;
     }
 
-    /* Input == Output aliasing guard BEFORE O_TRUNC */
-    struct stat st_out;
-    if (stat(out_path, &st_out) == 0) {
-        if (st_in.st_dev == st_out.st_dev && st_in.st_ino == st_out.st_ino) {
-            close(in_fd);
-            return EXIT_ALIAS_IO;
-        }
-    }
-
+    /* Copy input into private anonymous memory so external mutation/truncation
+       cannot bypass validation or cause SIGBUS. Keep in_fd open until after
+       fd-based output aliasing check so the input inode cannot be recycled. */
     size_t in_size = (size_t)st_in.st_size;
-    const uint8_t *in_ptr = (const uint8_t *)mmap(NULL, in_size, PROT_READ, MAP_PRIVATE, in_fd, 0);
+    uint8_t *in_ptr = (uint8_t *)mmap(NULL, in_size, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANON, -1, 0);
     if (in_ptr == MAP_FAILED) {
         close(in_fd);
         return EXIT_MMAP_FAIL;
     }
+    size_t rd_off = 0;
+    while (rd_off < in_size) {
+        ssize_t n = read(in_fd, in_ptr + rd_off, in_size - rd_off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(in_fd);
+            return EXIT_STAT_IN;
+        }
+        if (n == 0) {
+            close(in_fd);
+            return EXIT_SIZE_MISMATCH;
+        }
+        rd_off += (size_t)n;
+    }
 
     const InputHeader *hdr = (const InputHeader *)in_ptr;
     if (memcmp(hdr->magic, "SARB0001", 8) != 0) {
+        close(in_fd);
         return EXIT_BAD_MAGIC;
     }
     if (hdr->version != 1 || hdr->flags != 0 || hdr->reserved != 0) {
+        close(in_fd);
         return EXIT_BAD_HEADER;
+    }
+    for (int k = 0; k < 24; ++k) {
+        if (hdr->pad[k] != 0) {
+            close(in_fd);
+            return EXIT_BAD_HEADER;
+        }
     }
     uint64_t num_series = hdr->num_series;
     uint64_t T = hdr->T;
@@ -180,25 +224,34 @@ int main(int argc, char **argv) {
         num_scenarios == 0 || num_scenarios > 100000 ||
         max_S < 2 || max_S > 4096 ||
         num_traj > num_scenarios) {
+        close(in_fd);
         return EXIT_BAD_HEADER;
     }
 
     uint64_t prices_count = num_series * T;
     uint64_t expected_in = 64ULL + prices_count * 8ULL + num_scenarios * 64ULL;
     if ((uint64_t)in_size != expected_in) {
+        close(in_fd);
         return EXIT_SIZE_MISMATCH;
     }
 
     const double *prices = (const double *)(in_ptr + 64);
     const ScenarioSpec *specs = (const ScenarioSpec *)(in_ptr + 64 + prices_count * 8ULL);
 
-    /* Strict finiteness guard on all prices */
+    /* Strict finiteness guard on all prices + track max(|p_t|) */
     const uint64_t *price_bits = (const uint64_t *)prices;
+    uint64_t max_abs_p_bits = 0;
     for (uint64_t i = 0; i < prices_count; ++i) {
-        if (!is_finite_bits(price_bits[i])) {
+        uint64_t pb = price_bits[i];
+        if (!is_finite_bits(pb)) {
+            close(in_fd);
             return EXIT_NONFINITE;
         }
+        uint64_t ab = pb & 0x7FFFFFFFFFFFFFFFULL;
+        if (ab > max_abs_p_bits) max_abs_p_bits = ab;
     }
+    double max_abs_p = 0.0;
+    memcpy(&max_abs_p, &max_abs_p_bits, sizeof(max_abs_p));
 
     /* Validate all scenarios */
     uint64_t actual_traj = 0;
@@ -207,52 +260,94 @@ int main(int argc, char **argv) {
         if (!is_finite_f64(sc->E_max) || !is_finite_f64(sc->P_max) ||
             !is_finite_f64(sc->eta_c) || !is_finite_f64(sc->eta_d) ||
             !is_finite_f64(sc->kappa)) {
+            close(in_fd);
             return EXIT_NONFINITE;
         }
         if (sc->price_series_idx >= num_series ||
             sc->S < 2 || sc->S > max_S ||
             sc->s_init >= sc->S || sc->s_term_min >= sc->S ||
             sc->flags > 1 || sc->pad != 0) {
+            close(in_fd);
             return EXIT_BAD_SCENARIO;
         }
         if (!(sc->E_max > 0.0) || !(sc->P_max > 0.0) ||
             !(sc->eta_c > 0.0 && sc->eta_c <= 1.0) ||
             !(sc->eta_d > 0.0 && sc->eta_d <= 1.0) ||
             !(sc->kappa >= 0.0)) {
+            close(in_fd);
             return EXIT_BAD_SCENARIO;
         }
-        double delta_e = sc->E_max / (double)(sc->S - 1);
-        int64_t kc = (int64_t)floor((sc->eta_c * sc->P_max) / delta_e + 1e-12);
-        int64_t kd = (int64_t)floor(sc->P_max / (sc->eta_d * delta_e) + 1e-12);
-        if (kc < 1 || kd < 1) {
+        if (!is_finite_f64(1000.0 * sc->P_max)) {
+            close(in_fd);
+            return EXIT_NONFINITE;
+        }
+        int64_t sm1 = (int64_t)sc->S - 1;
+        double delta_e = sc->E_max / (double)sm1;
+        double chg_scale = delta_e / sc->eta_c;
+        double dis_scale = sc->eta_d * delta_e;
+        if (!(delta_e > 0.0) || !is_finite_f64(delta_e) ||
+            !(chg_scale > 0.0) || !is_finite_f64(chg_scale) ||
+            !(dis_scale > 0.0) || !is_finite_f64(dis_scale)) {
+            close(in_fd);
             return EXIT_BAD_SCENARIO;
+        }
+        double p_kap = max_abs_p + sc->kappa;
+        if (!is_finite_f64(p_kap * chg_scale * (double)sm1) ||
+            !is_finite_f64(p_kap * dis_scale * (double)sm1)) {
+            close(in_fd);
+            return EXIT_NONFINITE;
+        }
+        double raw_c = (sc->eta_c * sc->P_max) / delta_e + 1e-12;
+        double raw_d = sc->P_max / dis_scale + 1e-12;
+        int64_t kc = 0, kd = 0;
+        if (!compute_clamped_step(raw_c, sm1, &kc) ||
+            !compute_clamped_step(raw_d, sm1, &kd)) {
+            close(in_fd);
+            return EXIT_BAD_SCENARIO;
+        }
+        if (sc->s_term_min > sc->s_init) {
+            uint64_t needed = (uint64_t)(sc->s_term_min - sc->s_init);
+            if (T * (uint64_t)kc < needed) {
+                close(in_fd);
+                return EXIT_INFEASIBLE;
+            }
         }
         actual_traj += sc->flags;
     }
     if (actual_traj != num_traj) {
+        close(in_fd);
         return EXIT_BAD_HEADER;
     }
 
     uint64_t out_size = 64ULL + num_scenarios * sizeof(ResultRec) + num_traj * T * 24ULL;
     if (out_size > 0x40000000ULL) {
-        return EXIT_BAD_HEADER;
+        close(in_fd);
+        return EXIT_MMAP_FAIL;
     }
     uint8_t *out_buf = (uint8_t *)mmap(NULL, (size_t)out_size, PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_ANON, -1, 0);
     if (out_buf == MAP_FAILED) {
+        close(in_fd);
         return EXIT_MMAP_FAIL;
     }
 
-    /* Scratch buffers (scalar) */
+    /* Unified 1 GiB scratch acceptance budget matching paired NEON-C / ARM64 */
+    uint64_t paired_stride = max_S * 16ULL;
+    uint64_t paired_pol_one = ((T * max_S * 2ULL) + 15ULL) & ~15ULL;
+    uint64_t scratch_budget = 12ULL * paired_stride + 2ULL * paired_pol_one;
+    if (scratch_budget > 0x40000000ULL) {
+        close(in_fd);
+        return EXIT_MMAP_FAIL;
+    }
+
+    /* Scalar scratch allocation */
     uint64_t vec_bytes = 8ULL * max_S * sizeof(double) + 4ULL * max_S * sizeof(int64_t);
     uint64_t pol_bytes = T * max_S * sizeof(int16_t);
     uint64_t scratch_size = vec_bytes + pol_bytes + 64ULL;
-    if (scratch_size > 0x40000000ULL) {
-        return EXIT_BAD_HEADER;
-    }
     uint8_t *scratch = (uint8_t *)mmap(NULL, (size_t)scratch_size, PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_ANON, -1, 0);
     if (scratch == MAP_FAILED) {
+        close(in_fd);
         return EXIT_MMAP_FAIL;
     }
 
@@ -281,18 +376,17 @@ int main(int argc, char **argv) {
         int64_t S = (int64_t)sc->S;
         int64_t Sm1 = S - 1;
         double delta_e = sc->E_max / (double)Sm1;
-        int64_t kc = (int64_t)floor((sc->eta_c * sc->P_max) / delta_e + 1e-12);
-        int64_t kd = (int64_t)floor(sc->P_max / (sc->eta_d * delta_e) + 1e-12);
-        if (kc > Sm1) kc = Sm1;
-        if (kd > Sm1) kd = Sm1;
+        double chg_scale = delta_e / sc->eta_c;
+        double dis_scale = sc->eta_d * delta_e;
+        int64_t kc = 0, kd = 0;
+        compute_clamped_step((sc->eta_c * sc->P_max) / delta_e + 1e-12, Sm1, &kc);
+        compute_clamped_step(sc->P_max / dis_scale + 1e-12, Sm1, &kd);
         int64_t wc = kc + 1;
         int64_t wd = kd + 1;
         int64_t Lc = (Sm1 / wc) * wc;
         int64_t rem_c_init = Sm1 - Lc;
         int64_t rem_d_init = Sm1 % wd;
-        double neg_chg_scale = -(delta_e / sc->eta_c);
-        double chg_scale = delta_e / sc->eta_c;
-        double dis_scale = sc->eta_d * delta_e;
+        double neg_chg_scale = -chg_scale;
         double kappa = sc->kappa;
         const double *p = prices + (uint64_t)sc->price_series_idx * T;
 
@@ -481,10 +575,19 @@ int main(int argc, char **argv) {
         rr->neg_price_share = (rollout_net > 0.0) ? (neg_rev / rollout_net) : 0.0;
         rr->final_soc_mwh = (double)s * delta_e;
         rr->rev_per_kw_yr = rollout_net / (1000.0 * sc->P_max);
+
+        if (!result_all_finite(rr)) {
+            close(in_fd);
+            return EXIT_NONFINITE;
+        }
+        if (s < (int64_t)sc->s_term_min || v0_opt <= -1e200) {
+            close(in_fd);
+            return EXIT_INFEASIBLE;
+        }
     }
 
     uint64_t kernel_t1 = read_cntvct();
-    uint64_t total_t1 = read_cntvct();
+    uint64_t total_t1 = kernel_t1;
 
     OutputHeader *oh = (OutputHeader *)out_buf;
     memcpy(oh->magic, "SARO0001", 8);
@@ -499,16 +602,37 @@ int main(int argc, char **argv) {
     oh->total_ticks = total_t1 - total_t0;
     oh->paired_batches = num_scenarios;
 
-    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    /* TOCTOU-free output open: open WITHOUT O_TRUNC, fstat(out_fd) fail-closed,
+       verify (st_dev, st_ino) != input fd, ONLY THEN ftruncate(out_fd, 0). */
+    int out_fd = open(out_path, O_WRONLY | O_CREAT, 0644);
     if (out_fd < 0) {
+        close(in_fd);
         return EXIT_OPEN_OUT;
     }
+    struct stat st_out;
+    if (fstat(out_fd, &st_out) != 0) {
+        close(out_fd);
+        close(in_fd);
+        return EXIT_OPEN_OUT;
+    }
+    if (st_in.st_dev == st_out.st_dev && st_in.st_ino == st_out.st_ino) {
+        close(out_fd);
+        close(in_fd);
+        return EXIT_ALIAS_IO;
+    }
+    if (ftruncate(out_fd, 0) != 0) {
+        close(out_fd);
+        close(in_fd);
+        return EXIT_WRITE_FAIL;
+    }
+
     const uint8_t *wp = out_buf;
     size_t rem = (size_t)out_size;
     while (rem > 0) {
         ssize_t n = write(out_fd, wp, rem);
         if (n <= 0) {
             close(out_fd);
+            close(in_fd);
             return EXIT_WRITE_FAIL;
         }
         wp += (size_t)n;

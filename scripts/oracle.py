@@ -3,35 +3,50 @@
 
 1. Exact Bellman Backward-Induction DP (Van Herk O(T*S) NumPy reference)
 2. Direct Brute-Force O(T*S*K) Bellman DP (cross-checks separable Van Herk math)
-3. SciPy HiGHS Continuous-SoC Linear Program (LP upper bound — and detects
-   simultaneous charge/discharge pathology under negative prices!)
-4. SciPy HiGHS Continuous-SoC Mixed-Integer Linear Program (MILP — enforces
-   physical inverter mutual-exclusivity b_t * d_t = 0 so we can separate the
-   discrete-SoC grid convergence gap from the negative-price LP burn pathology!)
+3. SciPy HiGHS Continuous-SoC Linear Program (LP upper bound — and decomposes
+   simultaneous charge/discharge net AC import vs excess simultaneous-operation
+   energy loss under negative prices)
+4. SciPy HiGHS Continuous-SoC Mixed-Integer Linear Program (MILP with explicit
+   `mip_rel_gap=0.0` and dual-bound verification, enforcing physical inverter
+   mutual exclusivity b_t * d_t = 0)
 """
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
 
 import numpy as np
+from io_format import ScenarioResult, ScenarioSpec, compute_step_limits
 from scipy import sparse
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 
-from io_format import ScenarioResult, ScenarioSpec, compute_step_limits
-
 NEG_INF_SENTINEL = -1e300
+
+
+def _check_terminal_feasibility(T: int, spec: ScenarioSpec, kc: int) -> None:
+    if kc < 1:
+        raise ValueError(f"Invalid charge step limit K_c={kc}")
+    if spec.s_term_min > spec.s_init:
+        needed = spec.s_term_min - spec.s_init
+        if T * kc < needed:
+            raise ValueError(
+                f"Infeasible terminal SoC constraint: s_init={spec.s_init}, "
+                f"s_term_min={spec.s_term_min}, T={T}, K_c={kc} (max gain {T * kc} < {needed})"
+            )
 
 
 def solve_dp_van_herk(
     prices: np.ndarray,
     spec: ScenarioSpec,
-) -> Tuple[ScenarioResult, Optional[np.ndarray]]:
+) -> tuple[ScenarioResult, np.ndarray | None]:
     """Exact Bellman backward induction using separable Van Herk sliding-window max."""
     p = np.asarray(prices, dtype=np.float64)
     T = p.shape[0]
     S = spec.S
     delta_e, kc, kd = compute_step_limits(S, spec.E_max, spec.P_max, spec.eta_c, spec.eta_d)
+    if kd < 1:
+        raise ValueError(f"Invalid discharge step limit K_d={kd}")
+    _check_terminal_feasibility(T, spec, kc)
+
     wc = kc + 1
     wd = kd + 1
     Lc = ((S - 1) // wc) * wc
@@ -161,12 +176,15 @@ def solve_dp_van_herk(
 def solve_dp_direct_bruteforce(
     prices: np.ndarray,
     spec: ScenarioSpec,
-) -> Tuple[ScenarioResult, Optional[np.ndarray]]:
+) -> tuple[ScenarioResult, np.ndarray | None]:
     """Direct O(T * S * (K_c + K_d)) Bellman DP without separable transform (cross-check)."""
     p = np.asarray(prices, dtype=np.float64)
     T = p.shape[0]
     S = spec.S
     delta_e, kc, kd = compute_step_limits(S, spec.E_max, spec.P_max, spec.eta_c, spec.eta_d)
+    if kd < 1:
+        raise ValueError(f"Invalid discharge step limit K_d={kd}")
+    _check_terminal_feasibility(T, spec, kc)
 
     v_next = np.zeros(S, dtype=np.float64)
     if spec.s_term_min > 0:
@@ -210,7 +228,7 @@ def _rollout_policy(
     policy: np.ndarray,
     delta_e: float,
     v0_opt: float,
-) -> Tuple[ScenarioResult, Optional[np.ndarray]]:
+) -> tuple[ScenarioResult, np.ndarray | None]:
     T = p.shape[0]
     s = spec.s_init
     gross_arb = 0.0
@@ -254,6 +272,13 @@ def _rollout_policy(
     final_soc = s * delta_e
     rev_kw_yr = rollout_net / (1000.0 * spec.P_max)
 
+    if not math.isfinite(v0_opt) or not math.isfinite(rollout_net):
+        raise ValueError(f"Non-finite DP output: v0={v0_opt}, rollout_net={rollout_net}")
+    if s < spec.s_term_min or v0_opt <= -1e200:
+        raise ValueError(
+            f"Infeasible terminal SoC after rollout: final_s={s} < s_term_min={spec.s_term_min}, v0={v0_opt}"
+        )
+
     res = ScenarioResult(
         v0_optimal_usd=v0_opt,
         rollout_net_usd=rollout_net,
@@ -280,7 +305,7 @@ def solve_highs_lp(
     kappa: float,
     e_init: float = 0.0,
     e_term_min: float = 0.0,
-) -> Dict:
+) -> dict:
     """Continuous-SoC LP upper bound via SciPy HiGHS (`linprog(method='highs')`).
 
     Variables (3*T total):
@@ -303,24 +328,19 @@ def solve_highs_lp(
     c[0:T] = p + kappa
     c[T : 2 * T] = kappa - p
 
-    # Build sparse A_eq (T x 3T)
     rows = []
     cols = []
     vals = []
     idx = np.arange(T)
-    # -eta_c * b[t]
     rows.append(idx)
     cols.append(idx)
     vals.append(np.full(T, -eta_c, dtype=np.float64))
-    # +(1/eta_d) * d[t]
     rows.append(idx)
     cols.append(T + idx)
     vals.append(np.full(T, 1.0 / eta_d, dtype=np.float64))
-    # +e[t+1]
     rows.append(idx)
     cols.append(2 * T + idx)
     vals.append(np.ones(T, dtype=np.float64))
-    # -e[t] for t >= 1
     t_ge1 = np.arange(1, T)
     rows.append(t_ge1)
     cols.append(2 * T + t_ge1 - 1)
@@ -357,10 +377,23 @@ def solve_highs_lp(
     net_usd = float(np.sum(p * (d - b) - kappa * (b + d)))
     sim_mask = (b > 1e-6) & (d > 1e-6)
     sim_hours = int(np.sum(sim_mask))
-    sim_profit_usd = float(
-        np.sum((p * (d - b) - kappa * (b + d))[sim_mask])
-    ) if sim_hours > 0 else 0.0
-    sim_burned_mwh = float(np.sum((b - d)[sim_mask])) if sim_hours > 0 else 0.0
+    sim_profit_usd = (
+        float(np.sum((p * (d - b) - kappa * (b + d))[sim_mask])) if sim_hours > 0 else 0.0
+    )
+    # Decompose simultaneous-hour energy accurately:
+    # - net AC import during simultaneous hours: sum(b_t - d_t)
+    # - excess AC import attributable strictly to simultaneous operation:
+    #   compare actual net AC import (b_t - d_t) against the minimum single-direction
+    #   AC import required to produce the exact same SoC change delta_e_t = e_t - e_{t-1}.
+    sim_net_ac_import_mwh = float(np.sum((b - d)[sim_mask])) if sim_hours > 0 else 0.0
+    sim_excess_import_mwh = 0.0
+    sim_soc_delta_mwh = 0.0
+    for h in np.where(sim_mask)[0]:
+        e_prev = e_init if h == 0 else float(e[h - 1])
+        dsoc = float(e[h]) - e_prev
+        sim_soc_delta_mwh += dsoc
+        pure_import = (dsoc / eta_c) if dsoc >= 0.0 else (dsoc * eta_d)
+        sim_excess_import_mwh += (float(b[h]) - float(d[h])) - pure_import
 
     return {
         "net_usd": net_usd,
@@ -371,7 +404,9 @@ def solve_highs_lp(
         "final_soc_mwh": float(e[-1]),
         "simultaneous_cd_hours": sim_hours,
         "simultaneous_cd_profit_usd": sim_profit_usd,
-        "simultaneous_cd_burned_mwh": sim_burned_mwh,
+        "simultaneous_cd_net_ac_import_mwh": sim_net_ac_import_mwh,
+        "simultaneous_cd_excess_import_mwh": sim_excess_import_mwh,
+        "simultaneous_cd_soc_delta_mwh": sim_soc_delta_mwh,
     }
 
 
@@ -384,19 +419,18 @@ def solve_highs_milp(
     kappa: float,
     e_init: float = 0.0,
     e_term_min: float = 0.0,
-) -> Dict:
+) -> dict:
     """Continuous-SoC MILP via SciPy HiGHS forbidding simultaneous charge+discharge.
 
+    Sets `mip_rel_gap=0.0` explicitly and reports both incumbent and `mip_dual_bound_usd`.
     Adds binary z_t in {0, 1} ONLY on hours where simultaneous charge+discharge
     could possibly be profitable: -p_t > kappa * (1 + eta_c*eta_d) / (1 - eta_c*eta_d)
-    (with tiny safety margin). This is 100% mathematically equivalent to full-horizon
-    binary variables (proven by KKT complementarity on all remaining hours) and solves
-    in milliseconds!
+    (with tiny safety margin). This is mathematically equivalent to full-horizon
+    binary variables by KKT complementarity on all remaining hours.
     """
     p = np.asarray(prices, dtype=np.float64)
     T = p.shape[0]
     eta_rt = eta_c * eta_d
-    # Simultaneous burn threshold: (-p_t)*(1 - eta_rt) - kappa*(1 + eta_rt) > 0
     if eta_rt < 1.0:
         thresh = -kappa * (1.0 + eta_rt) / (1.0 - eta_rt) + 1e-6
     else:
@@ -406,6 +440,8 @@ def solve_highs_milp(
     if n_bin == 0:
         lp = solve_highs_lp(prices, E_max, P_max, eta_c, eta_d, kappa, e_init, e_term_min)
         lp["binary_hours_constrained"] = 0
+        lp["mip_dual_bound_usd"] = lp["net_usd"]
+        lp["mip_gap"] = 0.0
         return lp
 
     n_vars = 3 * T + n_bin
@@ -424,9 +460,6 @@ def solve_highs_milp(
     lb[3 * T - 1] = e_term_min
     ub[3 * T :] = 1.0
 
-    # Equality rows (0..T-1) + 2*n_bin inequality rows:
-    #   b[t] - P_max * z[j] <= 0
-    #   d[t] + P_max * z[j] <= P_max
     rows = []
     cols = []
     vals = []
@@ -446,7 +479,6 @@ def solve_highs_milp(
     vals.append(np.full(T - 1, -1.0, dtype=np.float64))
 
     j_idx = np.arange(n_bin)
-    # Row T + 2*j: b[t] - P_max * z[j] <= 0
     r_b = T + 2 * j_idx
     rows.append(r_b)
     cols.append(cand_hours)
@@ -454,7 +486,6 @@ def solve_highs_milp(
     rows.append(r_b)
     cols.append(3 * T + j_idx)
     vals.append(np.full(n_bin, -P_max, dtype=np.float64))
-    # Row T + 2*j + 1: d[t] + P_max * z[j] <= P_max
     r_d = T + 2 * j_idx + 1
     rows.append(r_d)
     cols.append(T + cand_hours)
@@ -481,6 +512,7 @@ def solve_highs_milp(
         integrality=integrality,
         bounds=Bounds(lb, ub),
         constraints=LinearConstraint(A, con_lb, con_ub),
+        options={"mip_rel_gap": 0.0},
     )
     if not res.success:
         raise RuntimeError(f"HiGHS MILP failed: {res.message}")
@@ -491,8 +523,13 @@ def solve_highs_milp(
     e = x[2 * T : 3 * T]
     net_usd = float(np.sum(p * (d - b) - kappa * (b + d)))
     sim_hours = int(np.sum((b > 1e-6) & (d > 1e-6)))
+    # milp minimizes c^T x = -profit, so upper bound on profit is -mip_dual_bound
+    dual_bound_usd = float(-res.mip_dual_bound) if res.mip_dual_bound is not None else net_usd
+    mip_gap = float(res.mip_gap) if res.mip_gap is not None else 0.0
     return {
         "net_usd": net_usd,
+        "mip_dual_bound_usd": dual_bound_usd,
+        "mip_gap": mip_gap,
         "rev_per_kw_yr": net_usd / (1000.0 * P_max),
         "total_charge_mwh": float(np.sum(b)),
         "total_discharge_mwh": float(np.sum(d)),
