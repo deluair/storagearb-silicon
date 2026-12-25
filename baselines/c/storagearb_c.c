@@ -1,6 +1,6 @@
 /*
  * Matched Scalar-C baseline for Grid-Scale Battery Storage Arbitrage DP.
- * Compiled with: clang -O3 -fno-tree-vectorize -fno-slp-vectorize
+ * Compiled with: clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize
  *
  * Implements the exact same SARB0001/SARO0001 binary protocol, private input
  * snapshot, TOCTOU-free fd aliasing guard (open without O_TRUNC -> fstat ->

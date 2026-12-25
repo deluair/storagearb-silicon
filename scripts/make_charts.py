@@ -74,8 +74,8 @@ def make_benchmark_figure(data: dict) -> None:
     ax = axes[0, 0]
     labels = [
         f"Raw ARM64+NEON\n({bin_kib:.1f} KiB Mach-O)",
-        "NEON-C\n(clang -O3)",
-        "Scalar-C\n(-O3 no-vec)",
+        "NEON-C\n(-O3 -mcpu=native)",
+        "Scalar-C\n(-O3 -mcpu=native\nno-vec)",
         "SciPy HiGHS\n(Continuous LP)",
         "Python NumPy\n(Van Herk DP)",
     ]
@@ -103,9 +103,16 @@ def make_benchmark_figure(data: dict) -> None:
     ax.grid(axis="x", alpha=0.5)
     # Ample right margin in log-space so the longest annotation stays cleanly inside the frame
     ax.set_xlim(min(vals) * 0.55, max(vals) * 38.0)
+    neonc_ratio = spd["vs_neon_c_o3"]
+    if neonc_ratio < 0.995:
+        neonc_lbl = f"{neonc_ratio:.2f}x (C faster)"
+    elif neonc_ratio <= 1.005:
+        neonc_lbl = f"{neonc_ratio:.2f}x (parity)"
+    else:
+        neonc_lbl = f"{neonc_ratio:.2f}x slower"
     ratios = [
         "1.00x (baseline)",
-        f"{spd['vs_neon_c_o3']:.2f}x slower",
+        neonc_lbl,
         f"{spd['vs_scalar_c_o3_novec']:.2f}x slower",
         f"{spd['vs_scipy_highs_lp_per_solve']:.0f}x slower",
         f"{spd['vs_python_numpy_dp_per_solve']:.0f}x slower",

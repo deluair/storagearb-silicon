@@ -5,7 +5,17 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
-PYTHON="${PYTHON:-python3}"
+if [ -z "${PYTHON:-}" ]; then
+    PYTHON="python3"
+    if ! "$PYTHON" -c "import numpy, scipy" >/dev/null 2>&1; then
+        for cand in /usr/local/bin/python3 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.14 /usr/bin/python3; do
+            if [ -x "$cand" ] && "$cand" -c "import numpy, scipy" >/dev/null 2>&1; then
+                PYTHON="$cand"
+                break
+            fi
+        done
+    fi
+fi
 
 echo "=== [Gate 1/6] Data Manifest Read-Only & Raw-ZIP-to-NPZ Verification ==="
 "$PYTHON" scripts/fetch_data.py --verify
@@ -81,11 +91,11 @@ print(
 PY
 
 echo "=== [Gate 3/6] Compile Matched Scalar-C and NEON-C Baselines ==="
-clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror \
+clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror \
     baselines/c/storagearb_c.c -o baselines/c/storagearb_c -lm
-clang -O3 -Wall -Wextra -Werror \
+clang -O3 -mcpu=native -Wall -Wextra -Werror \
     baselines/c/storagearb_c_simd.c -o baselines/c/storagearb_c_simd -lm
-echo "PASS: compiled Scalar-C and NEON-C cleanly with -Wall -Wextra -Werror"
+echo "PASS: compiled Scalar-C and NEON-C cleanly with -O3 -mcpu=native -Wall -Wextra -Werror"
 
 echo "=== [Gate 4/6] Deterministic Exit Codes (0..13), Security Guards & Oracle Verification ==="
 "$PYTHON" tests/test_suite.py

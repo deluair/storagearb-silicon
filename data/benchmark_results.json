@@ -1,10 +1,10 @@
 {
   "schema_version": 2,
-  "generated_utc": "2026-12-24T15:09:15Z",
+  "generated_utc": "2026-12-25T03:19:51Z",
   "platform": {
     "system": "Darwin",
     "machine": "arm64",
-    "python_version": "3.14.4"
+    "python_version": "3.13.3"
   },
   "dataset": {
     "name": "NYISO 2025 DAM Hourly Zonal LBMP",
@@ -15,8 +15,8 @@
   "binaries": {
     "arm64_neon": {
       "path": "dist/storagearb_arm64",
-      "bytes": 16768,
-      "sha256": "0e0047c3b2a986328d5aecc65fc03ab325f9eb3784b8ee1b377118942504d6b7",
+      "bytes": 34752,
+      "sha256": "48876593b3d5fdcc5520b6d49486ca1e617629ab097fec8a8afdc5a2308ab93d",
       "cntfrq_hz": 24000000,
       "instructions": 924,
       "neon_2d_opcodes": 27,
@@ -25,15 +25,15 @@
     },
     "neon_c_o3": {
       "path": "baselines/c/storagearb_c_simd",
-      "bytes": 33904,
-      "sha256": "080bf71a8b27b18d2e7a2e0ea142f86219b4c4b08c022ae2d07c1afd4aac90e4",
+      "bytes": 33936,
+      "sha256": "38da91cac76c8b383b6b76fb49f11cd4032c68cd05f2d9be43a82ce7119ea405",
       "cntfrq_hz": 1000000000,
       "paired_batches_1100": 557
     },
     "scalar_c_o3_novec": {
       "path": "baselines/c/storagearb_c",
       "bytes": 33776,
-      "sha256": "d66a6cd93739d8a98911a703f55438a81c6f23b13d37db8e9523da441dbb04e1",
+      "sha256": "69792e22bda4b8d63ff14367dd0201a6a112d4f58d8126ea8fece11b1998bdc1",
       "cntfrq_hz": 1000000000,
       "paired_batches_1100": 1100
     }
@@ -67,209 +67,209 @@
     "arm64_neon": {
       "kernel": {
         "reps": 7,
-        "min_ms": 1247.445,
-        "median_ms": 1398.565,
-        "mean_ms": 1431.911,
-        "max_ms": 1674.99,
+        "min_ms": 813.016,
+        "median_ms": 817.725,
+        "mean_ms": 817.602,
+        "max_ms": 826.101,
         "all_ms": [
-          1325.543,
-          1247.445,
-          1247.453,
-          1651.286,
-          1674.99,
-          1478.094,
-          1398.565
+          817.773,
+          817.725,
+          815.295,
+          826.101,
+          819.622,
+          813.681,
+          813.016
         ]
       },
       "total": {
         "reps": 7,
-        "min_ms": 1247.658,
-        "median_ms": 1398.848,
-        "mean_ms": 1432.147,
-        "max_ms": 1675.219,
+        "min_ms": 813.171,
+        "median_ms": 817.883,
+        "mean_ms": 817.765,
+        "max_ms": 826.253,
         "all_ms": [
-          1325.73,
-          1247.658,
-          1247.672,
-          1651.549,
-          1675.219,
-          1478.351,
-          1398.848
+          817.963,
+          817.883,
+          815.45,
+          826.253,
+          819.777,
+          813.854,
+          813.171
         ]
       },
       "wall": {
         "reps": 7,
-        "min_ms": 1251.785,
-        "median_ms": 1404.039,
-        "mean_ms": 1436.822,
-        "max_ms": 1680.007,
+        "min_ms": 816.584,
+        "median_ms": 821.287,
+        "mean_ms": 821.067,
+        "max_ms": 829.337,
         "all_ms": [
-          1329.843,
-          1251.911,
-          1251.785,
-          1657.607,
-          1680.007,
-          1482.56,
-          1404.039
+          821.323,
+          821.287,
+          818.919,
+          829.337,
+          822.641,
+          817.376,
+          816.584
         ]
       },
-      "ms_per_full_year_solve": 1.2714,
-      "million_zone_hours_per_sec": 6.89
+      "ms_per_full_year_solve": 0.7434,
+      "million_zone_hours_per_sec": 11.784
     },
     "neon_c_o3": {
       "kernel": {
         "reps": 7,
-        "min_ms": 1218.396,
-        "median_ms": 1722.895,
-        "mean_ms": 1650.954,
-        "max_ms": 1998.723,
+        "min_ms": 771.108,
+        "median_ms": 776.189,
+        "mean_ms": 776.047,
+        "max_ms": 779.616,
         "all_ms": [
-          1722.895,
-          1483.791,
-          1998.723,
-          1782.239,
-          1488.016,
-          1862.617,
-          1218.396
+          771.108,
+          774.392,
+          779.0,
+          779.616,
+          778.137,
+          773.886,
+          776.189
         ]
       },
       "total": {
         "reps": 7,
-        "min_ms": 1218.595,
-        "median_ms": 1723.182,
-        "mean_ms": 1651.2,
-        "max_ms": 1998.99,
+        "min_ms": 771.27,
+        "median_ms": 776.351,
+        "mean_ms": 776.428,
+        "max_ms": 779.782,
         "all_ms": [
-          1723.182,
-          1484.039,
-          1998.99,
-          1782.476,
-          1488.228,
-          1862.893,
-          1218.595
+          771.27,
+          775.602,
+          779.284,
+          779.782,
+          778.296,
+          774.408,
+          776.351
         ]
       },
       "wall": {
         "reps": 7,
-        "min_ms": 1222.535,
-        "median_ms": 1728.219,
-        "mean_ms": 1656.053,
-        "max_ms": 2005.552,
+        "min_ms": 774.423,
+        "median_ms": 779.639,
+        "mean_ms": 779.605,
+        "max_ms": 782.781,
         "all_ms": [
-          1728.219,
-          1488.068,
-          2005.552,
-          1787.098,
-          1492.775,
-          1868.124,
-          1222.535
+          774.423,
+          778.8,
+          782.529,
+          782.781,
+          780.806,
+          778.255,
+          779.639
         ]
       },
-      "ms_per_full_year_solve": 1.5663,
-      "million_zone_hours_per_sec": 5.593
+      "ms_per_full_year_solve": 0.7056,
+      "million_zone_hours_per_sec": 12.414
     },
     "scalar_c_o3_novec": {
       "kernel": {
         "reps": 7,
-        "min_ms": 2003.499,
-        "median_ms": 2738.374,
-        "mean_ms": 2653.453,
-        "max_ms": 3053.822,
+        "min_ms": 1699.103,
+        "median_ms": 1705.499,
+        "mean_ms": 1710.288,
+        "max_ms": 1733.201,
         "all_ms": [
-          2727.104,
-          2435.308,
-          2809.881,
-          3053.822,
-          2738.374,
-          2806.186,
-          2003.499
+          1699.103,
+          1704.622,
+          1705.499,
+          1718.69,
+          1733.201,
+          1708.736,
+          1702.165
         ]
       },
       "total": {
         "reps": 7,
-        "min_ms": 2003.693,
-        "median_ms": 2738.599,
-        "mean_ms": 2653.672,
-        "max_ms": 3054.043,
+        "min_ms": 1699.307,
+        "median_ms": 1706.445,
+        "mean_ms": 1710.793,
+        "max_ms": 1733.356,
         "all_ms": [
-          2727.322,
-          2435.498,
-          2810.104,
-          3054.043,
-          2738.599,
-          2806.449,
-          2003.693
+          1699.307,
+          1706.445,
+          1705.66,
+          1719.168,
+          1733.356,
+          1709.277,
+          1702.334
         ]
       },
       "wall": {
         "reps": 7,
-        "min_ms": 2008.045,
-        "median_ms": 2742.902,
-        "mean_ms": 2658.07,
-        "max_ms": 3058.4,
+        "min_ms": 1704.43,
+        "median_ms": 1710.478,
+        "mean_ms": 1714.501,
+        "max_ms": 1736.055,
         "all_ms": [
-          2731.891,
-          2439.301,
-          2814.514,
-          3058.4,
-          2742.902,
-          2811.434,
-          2008.045
+          1704.43,
+          1709.529,
+          1710.478,
+          1722.88,
+          1736.055,
+          1712.575,
+          1705.561
         ]
       },
-      "ms_per_full_year_solve": 2.4894,
-      "million_zone_hours_per_sec": 3.519
+      "ms_per_full_year_solve": 1.5505,
+      "million_zone_hours_per_sec": 5.65
     },
     "python_oracles_11_zone_ref": {
       "num_solves_timed": 11,
       "numpy_dp_s51_per_solve_ms": {
         "reps": 11,
-        "min_ms": 439.091,
-        "median_ms": 446.629,
-        "mean_ms": 473.731,
-        "max_ms": 631.051,
+        "min_ms": 398.959,
+        "median_ms": 401.302,
+        "mean_ms": 403.041,
+        "max_ms": 410.54,
         "all_ms": [
-          440.272,
-          441.465,
-          453.555,
-          631.051,
-          555.289,
-          466.945,
-          447.189,
-          439.091,
-          444.832,
-          444.721,
-          446.629
+          408.031,
+          400.929,
+          400.147,
+          406.156,
+          401.158,
+          399.844,
+          398.959,
+          401.97,
+          410.54,
+          401.302,
+          404.413
         ]
       },
       "numpy_dp_s51_max_abs_diff_v0_usd": 6.912159733474255e-11,
       "numpy_dp_s51_max_abs_diff_rollout_usd": 1.4551915228366852e-11,
       "scipy_highs_lp_per_solve_ms": {
         "reps": 11,
-        "min_ms": 98.671,
-        "median_ms": 102.745,
-        "mean_ms": 107.956,
-        "max_ms": 152.705,
+        "min_ms": 91.508,
+        "median_ms": 93.66,
+        "mean_ms": 98.027,
+        "max_ms": 132.996,
         "all_ms": [
-          106.927,
-          103.983,
-          102.745,
-          152.705,
-          112.564,
-          106.703,
-          102.094,
-          98.671,
-          100.092,
-          100.57,
-          100.463
+          132.996,
+          93.66,
+          93.626,
+          92.114,
+          91.925,
+          94.645,
+          91.591,
+          99.18,
+          93.697,
+          103.356,
+          91.508
         ]
       }
     },
     "speedups_vs_arm64_kernel": {
-      "vs_neon_c_o3": 1.232,
-      "vs_scalar_c_o3_novec": 1.958,
-      "vs_python_numpy_dp_per_solve": 351.3,
-      "vs_scipy_highs_lp_per_solve": 80.8
+      "vs_neon_c_o3": 0.949,
+      "vs_scalar_c_o3_novec": 2.086,
+      "vs_python_numpy_dp_per_solve": 539.8,
+      "vs_scipy_highs_lp_per_solve": 126.0
     },
     "cross_binary_max_abs_diffs": {
       "arm64_neon": {

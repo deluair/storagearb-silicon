@@ -2,7 +2,7 @@
 
 # storagearb-silicon
 
-**Grid-scale battery energy storage arbitrage valuation via exact Bellman backward-induction Dynamic Programming, implemented as a raw Python-emitted Apple Silicon AArch64 + NEON Mach-O binary (`16,768 B` / `16.4 KiB`, zero libc/libm imports).**
+**Grid-scale battery energy storage arbitrage valuation via exact Bellman backward-induction Dynamic Programming, implemented as a raw Python-emitted Apple Silicon AArch64 + NEON Mach-O binary (`34,752 B` / `33.9 KiB` ad-hoc signed, `__text = 3,696 B` / `924` instructions, zero libc/libm imports).**
 
 Evaluated on full calendar-year **2025 NYISO Day-Ahead Market (DAM) Hourly Zonal LBMP** prices across all **11 NYISO load zones** (`96,360` real zone-hours):
 - **Bit-identical (`0.000e+00` across all 12 result fields and all hourly trajectories)** between `dist/storagearb_arm64`, matched **NEON-C**, and matched **Scalar-C** across all `1,100` scenarios.
@@ -13,12 +13,12 @@ Evaluated on full calendar-year **2025 NYISO Day-Ahead Market (DAM) Hourly Zonal
 
 ## Headline Results (All From `data/benchmark_results.json`)
 
-- **Throughput (1,100 full-year 8,760h DP solves = 9,636,000 zone-hours, `S=51`):**
-  - **Raw ARM64+NEON (`dist/storagearb_arm64`, `16,768 B` = `16.4 KiB`, `924` instructions, `27` `.2d` NEON opcodes):** **`1,398.57 ms` (`1398.57 ms`) median** (`1.271 ms/solve`, **`6.890M` zone-hours/sec**)
-  - **Matched NEON-C (`clang -O3`):** `1,722.89 ms` (`1722.89 ms`) median (`1.566 ms/solve`) — raw ARM64+NEON is **`1.23x` faster**
-  - **Matched Scalar-C (`clang -O3 -fno-tree-vectorize -fno-slp-vectorize`):** `2,738.37 ms` (`2738.37 ms`) median (`2.489 ms/solve`) — raw ARM64+NEON is **`1.96x` faster**
-  - **SciPy HiGHS Continuous LP (`linprog(method='highs')`):** `102.75 ms/solve` median — **`80.8x` slower** per solve
-  - **Python NumPy Van Herk DP (`S=51`):** `446.63 ms/solve` median — **`351.3x` slower** per solve
+- **Throughput (1,100 full-year 8,760h DP solves = 9,636,000 zone-hours, `S=51`, Apple M4 live receipt):**
+  - **Raw ARM64+NEON (`dist/storagearb_arm64`, `34,752 B` = `33.9 KiB` ad-hoc signed, `924` instructions, `27` `.2d` NEON opcodes):** **`817.73 ms` median** (`0.743 ms/solve`, **`11.784M` zone-hours/sec**)
+  - **Matched Fair NEON-C (`clang -O3 -mcpu=native`, `restrict`, dual-ended block-strided Van Herk):** **`776.19 ms` median** (`0.706 ms/solve`, **`12.414M` zone-hours/sec**) — ratio **`0.95x`** (fair NEON-C is `5.1%` lower runtime / `1.05x` faster than hand-emitted ARM64; see fair-C re-audit below for original pre-remediation `1,398.57 ms` vs `1,722.89 ms` = `1.23x` and Track 5 M5 Max `1.044x` `RECLASSIFIED_PARITY` receipts)
+  - **Matched Scalar-C (`clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize`):** `1,705.50 ms` (`1705.50 ms`) median (`1.551 ms/solve`) — raw ARM64+NEON is **`2.09x` faster**
+  - **SciPy HiGHS Continuous LP (`linprog(method='highs')`):** `93.66 ms/solve` median — **`126.0x` slower** per solve
+  - **Python NumPy Van Herk DP (`S=51`):** `401.30 ms/solve` median — **`539.8x` slower** per solve
 - **Cross-Binary Numerical Precision:** `0.000e+00` maximum absolute difference across all `12` result fields and all `1,100` full-year scenarios between `dist/storagearb_arm64`, `NEON-C`, and `Scalar-C`; `1.46e-11` max rollout difference vs NumPy Van Herk DP across the 11-zone reference benchmark.
 - **NYISO 2025 4h / 85% RTE / $\kappa = \$5/\text{MWh}$ Valuation (`S=101`):**
   - Top arbitrage zones: **`LONGIL` (`$45.61/kW-yr`, `344.1` EFC)**, **`CAPITL` (`$44.94/kW-yr`, `348.4` EFC)**, **`N.Y.C.` (`$37.36/kW-yr`, `326.4` EFC)**
@@ -79,7 +79,7 @@ Applying the **Van Herk / Gil-Werman (1992)** block prefix/suffix sliding-window
 
 `src/emit_storagearb_arm64.py` directly emits the raw Mach-O executable `dist/storagearb_arm64` from Python without a C compiler, assembler, linker, or runtime library:
 
-- **Binary Footprint:** `16,768 B` (`16.4 KiB` / `16.8 KB`; `__text = 3,696 bytes = 924 instructions`), `nm -u` empty (`rc=0`), `otool -L` zero linked dylibs, valid ad-hoc `codesign -vvv`.
+- **Binary Footprint:** `34,752 B` (`33.9 KiB` ad-hoc signed on macOS 25.6; `16,416 B` unsigned Mach-O, `__text = 3,696 bytes = 924 instructions`), `nm -u` empty (`rc=0`), `otool -L` zero linked dylibs, valid ad-hoc `codesign -vvv`.
 - **2-Wide NEON `.2d` Paired Van Herk Engine:** Consecutive scenarios sharing `(S, K_c, K_d)` are paired into 128-bit `float64x2_t` / `uint64x2_t` NEON registers (`557` batches across the `1,100`-scenario sweep). Uses `27` genuine `.2d` vector opcodes (`fmla.2d`, `fmls.2d`, `fadd.2d`, `fsub.2d`, `fmul.2d`, `fcmgt.2d`, `fcmge.2d`, `add.2d`, `sub.2d`, `dup.2d`) and `33` `.16b` vector opcodes including in-place `bit.16b` masked updates.
 - **Zero Stack Spills & Clean Register Hygiene:** All 12 scratch array base pointers (`x0..x11`), loop invariants, and 5 NEON constant vectors (`v24..v28`) stay register-resident throughout the 8,760-hour backward-induction loop. Platform-reserved `x18` and Apple frame-pointer `x29` are never touched.
 - **Hardware Counter Timing (`CNTFRQ_EL0` / `CNTVCT_EL0`):** Each binary records its own live `CNTFRQ_EL0` and `isb`-fenced `CNTVCT_EL0` deltas into the `SARO0001` output header with identical `kernel_t0/t1` and `total_t0/t1` boundaries across ARM64, NEON-C, and Scalar-C (total timer stops right at `kernel_t1` before header formatting and output write). On macOS ARM64, C baselines linked against the current SDK observe `1,000,000,000 Hz` `CNTFRQ_EL0`, while the raw Mach-O declaring macOS 14 `LC_BUILD_VERSION` observes `24,000,000 Hz`, showing why per-binary `CNTFRQ_EL0` capture is mandatory.
@@ -88,20 +88,22 @@ Applying the **Van Herk / Gil-Werman (1992)** block prefix/suffix sliding-window
 
 ## Interleaved Multi-Rep Benchmark Receipts
 
-Measured on Apple Silicon (`Darwin arm64`), **7 interleaved round-robin repetitions** (after 1 untimed warmup per binary) on the **1,100-scenario NYISO 2025 sweep** (`11 zones × 5 durations × 4 RTEs × 5 degradation costs`, `8,760h`, `S=51`, `841,344 B` input). Python/SciPy oracles were timed directly across all 11 zones at `D=4h, RTE=85%, κ=$5/MWh`.
+Measured on Apple Silicon (`Darwin arm64`, Apple M4, Apple Clang 21.0.0), **7 interleaved round-robin repetitions** (after 1 untimed warmup per binary) on the **1,100-scenario NYISO 2025 sweep** (`11 zones × 5 durations × 4 RTEs × 5 degradation costs`, `8,760h`, `S=51`, `841,344 B` input). Python/SciPy oracles were timed directly across all 11 zones at `D=4h, RTE=85%, κ=$5/MWh`.
 
 | Implementation | Binary Size | `CNTFRQ_EL0` | 1,100-Solve Kernel Median (Min–Max) | Per-Solve Median | Throughput (M zone-hr/s) | Ratio vs ARM64+NEON | Max Diff vs Scalar-C (All 12 Fields) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Raw ARM64+NEON** (`dist/storagearb_arm64`) | **16,768 B** | 24,000,000 Hz | **1398.57 ms** (1247.45–1674.99) | **1.271 ms** | **6.890** | **1.00x** | `0.000e+00` |
-| **Matched NEON-C** (`clang -O3`) | 33,904 B | 1,000,000,000 Hz | 1722.89 ms (1218.40–1998.72) | 1.566 ms | 5.593 | 1.23x slower | `0.000e+00` |
-| **Matched Scalar-C** (`-O3 -fno-tree-vectorize -fno-slp-vectorize`) | 33,776 B | 1,000,000,000 Hz | 2738.37 ms (2003.50–3053.82) | 2.489 ms | 3.519 | 1.96x slower | ref |
-| **SciPy HiGHS LP** (`linprog(method='highs')`) | — | — | *(11 zones timed)* | 102.745 ms | 0.085 | 80.8x slower | continuous UB |
-| **Python NumPy DP** (Van Herk `S=51`) | — | — | *(11 zones timed)* | 446.629 ms | 0.020 | 351.3x slower | `1.46e-11` (rollout) / `6.91e-11` ($V_0$) |
+| **Raw ARM64+NEON** (`dist/storagearb_arm64`) | **34,752 B** | 24,000,000 Hz | **817.73 ms** (813.02–826.10) | **0.743 ms** | **11.784** | **1.00x** | `0.000e+00` |
+| **Matched Fair NEON-C** (`clang -O3 -mcpu=native`) | 33,936 B | 1,000,000,000 Hz | **776.19 ms** (771.11–779.62) | **0.706 ms** | **12.414** | **0.95x** (C faster) | `0.000e+00` |
+| **Matched Scalar-C** (`-O3 -mcpu=native -fno-tree/slp-vectorize`) | 33,776 B | 1,000,000,000 Hz | 1705.50 ms (1699.10–1733.20) | 1.551 ms | 5.650 | 2.09x slower | ref |
+| **SciPy HiGHS LP** (`linprog(method='highs')`) | — | — | *(11 zones timed)* | 93.660 ms | 0.094 | 126.0x slower | continuous UB |
+| **Python NumPy DP** (Van Herk `S=51`) | — | — | *(11 zones timed)* | 401.302 ms | 0.022 | 539.8x slower | `1.46e-11` (rollout) / `6.91e-11` ($V_0$) |
+
+*Historical transparency note:* The original pre-remediation receipt (`scripts/verify.sh` without `-mcpu=native`, monolithic `main()` without `restrict` causing 145 stack spills, and per-element `cnt_c`/`rem_c` resets that Clang if-converted into cross-domain GPR→SIMD `fmov/cmeq/dup/bit` stalls) measured **`1,398.57 ms`** ARM64 vs **`1,722.89 ms`** NEON-C (**`1.23x`**) and `2,738.37 ms` Scalar-C (`1.96x`). See the Track 5 M5 Max & fair-C re-audit table in the final section below for the complete side-by-side record.
 
 **Pinned Binary SHA-256 Hashes (from `data/benchmark_results.json`):**
-- `dist/storagearb_arm64`: `0e0047c3b2a986328d5aecc65fc03ab325f9eb3784b8ee1b377118942504d6b7`
-- `baselines/c/storagearb_c_simd`: `080bf71a8b27b18d2e7a2e0ea142f86219b4c4b08c022ae2d07c1afd4aac90e4`
-- `baselines/c/storagearb_c`: `d66a6cd93739d8a98911a703f55438a81c6f23b13d37db8e9523da441dbb04e1`
+- `dist/storagearb_arm64`: `48876593b3d5fdcc5520b6d49486ca1e617629ab097fec8a8afdc5a2308ab93d`
+- `baselines/c/storagearb_c_simd`: `38da91cac76c8b383b6b76fb49f11cd4032c68cd05f2d9be43a82ce7119ea405`
+- `baselines/c/storagearb_c`: `69792e22bda4b8d63ff14367dd0201a6a112d4f58d8126ea8fece11b1998bdc1`
 
 ---
 
@@ -183,7 +185,7 @@ All three compiled binaries (`dist/storagearb_arm64`, `NEON-C`, `Scalar-C`) copy
 1. **Perfect-Foresight Price-Taker Upper Bound:** Backward-induction DP over realized 2025 DAM LBMPs assumes perfect foresight over the full 8,760-hour horizon and zero price impact (price-taker). Real merchant batteries operate under forecast uncertainty and realize strictly lower revenues than this perfect-foresight benchmark.
 2. **Energy-Only Arbitrage (No Capacity / Ancillary Services):** Revenues reported here reflect Day-Ahead energy arbitrage only. Real NYISO BESS revenue stacks also include Installed Capacity (ICAP), Real-Time 5-minute volatility, and Regulation/Spinning Reserves.
 3. **Discrete-SoC Grid Gap vs Continuous LP/MILP:** Because DP discretizes SoC onto $S$ states, it incurs a downward floor-quantization gap (`~1.8–2.0%` at `S=51`, `~0.16–0.19%` at `S=101` for `4h`) relative to continuous-SoC HiGHS MILP/LP; comparing durations requires scaling $S$ with duration (constant $\Delta e$) so effective inverter power stays uniform. When a single continuous solve with complex multi-asset coupling constraints is needed, HiGHS MILP is strictly more expressive.
-4. **Honest Comparison vs NEON-C & Direct Syscall ABI Limitation:** Our raw Python-emitted ARM64+NEON Mach-O (`1,398.57 ms`) beats `clang -O3` NEON-C (`1,722.89 ms`) by `1.23x` on this 2-wide Van Herk kernel; this gap is likely driven by hand-allocated registers avoiding the inner-loop stack pointer reloads visible in the `clang` NEON-C disassembly and in-place `bit.16b` updates. However, NEON-C is far easier to maintain, links through `libSystem`, automatically adapts to future ARMv9/SME targets, and handles arbitrary model extensions (e.g., piecewise-linear degradation or state-dependent efficiency curves) cleanly. By contrast, `dist/storagearb_arm64` is Apple Silicon (`Darwin arm64`) only and invokes raw Darwin `svc #0x80` syscalls directly, which Apple does not guarantee as a stable ABI across future macOS versions.
+4. **Honest Comparison vs Fair NEON-C & Direct Syscall ABI Limitation:** While the original pre-remediation benchmark showed `dist/storagearb_arm64` (`1,398.57 ms`) beating an un-restricted `clang -O3` NEON-C baseline (`1,722.89 ms`) by `1.23x`, live re-auditing proved that advantage came from missing `-mcpu=native`, 145 stack spills in monolithic `main()`, and Clang if-converting `cnt_c == 0`/`rem_c == 0` into cross-domain GPR→SIMD `fmov/cmeq/dup/bit` stalls. Once `baselines/c/storagearb_c_simd.c` is compiled with `-O3 -mcpu=native` using `restrict` scratch arrays and textbook block-strided Van Herk loops (strict IEEE-754, zero `-ffast-math`, bit-exact `0.00e+00`), fair NEON-C lands at `1.044x` parity on Apple M5 Max (`727.99 ms` vs `697.01 ms`, `RECLASSIFIED_PARITY`) and **`0.95x`** (`776.19 ms` vs `817.73 ms`, `5.1%` lower runtime) with dual-ended block-strided scan on Apple M4. NEON-C is also far easier to maintain, links through `libSystem`, automatically adapts to future ARMv9/SME targets, and handles arbitrary model extensions (e.g., piecewise-linear degradation or state-dependent efficiency curves) cleanly. By contrast, `dist/storagearb_arm64` is Apple Silicon (`Darwin arm64`) only and invokes raw Darwin `svc #0x80` syscalls directly, which Apple does not guarantee as a stable ABI across future macOS versions.
 5. **Single-Core Execution:** All benchmarks run single-threaded on one Apple Silicon core to isolate ISA/microarchitectural efficiency; multi-core batch dispatch across scenarios is trivially embarrassingly parallel on top of this kernel.
 
 ---
@@ -208,10 +210,10 @@ python3 scripts/make_charts.py
 ```text
 storagearb-silicon/
 ├── src/emit_storagearb_arm64.py     # Raw AArch64+NEON Mach-O emitter (zero libc/libm)
-├── dist/storagearb_arm64            # Emitted & ad-hoc signed 16,768 B (16.4 KiB) binary
+├── dist/storagearb_arm64            # Emitted & ad-hoc signed 34,752 B (33.9 KiB; 3,696 B __text) binary
 ├── baselines/c/
-│   ├── storagearb_c.c               # Matched Scalar-C baseline (-O3 -fno-tree/slp-vectorize)
-│   └── storagearb_c_simd.c          # Matched 2-wide NEON-C baseline (-O3)
+│   ├── storagearb_c.c               # Matched Scalar-C baseline (-O3 -mcpu=native -fno-tree/slp-vectorize)
+│   └── storagearb_c_simd.c          # Matched fair 2-wide NEON-C baseline (-O3 -mcpu=native, block-strided Van Herk)
 ├── scripts/
 │   ├── fetch_data.py                # NYISO 2025 DAM downloader & fail-closed SHA-256 verifier
 │   ├── io_format.py                 # SARB0001/SARO0001 binary protocol & exit codes 0..13
@@ -236,12 +238,17 @@ storagearb-silicon/
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (storagearb-silicon):** **Yes for peak single-core kernel speed (`1.23×` faster than matched NEON-C / LLVM) — with standard maintenance caveats.** Strong +23.2% win over matched NEON-C (bit-exact 0.00e+00 diff, 80.8× faster than HiGHS LP): hand-pinned Van Herk prefix/suffix max-window DP avoids Clang's conservative pointer-aliasing reloads. For cross-platform (`x86_64`/Linux), multi-threaded, or team-maintained deployments, zero-dependency Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) remains the pragmatic default, reserving pure raw ARM64 assembly for this exact inner microkernel.
+> **Empirical Verdict (`storagearb-silicon` — `RECLASSIFIED_PARITY`):** **No for general production; use Rust (`std::arch::aarch64`) or fair `-O3 -mcpu=native` NEON-C (`<arm_neon.h>`).** The original published **`+23.2%` (`1.23×`)** lead (`1,398.57 ms` vs `1,722.89 ms`) did **not** survive an algorithmically fair `-O3 -mcpu=native` C baseline (strict IEEE-754, zero `-ffast-math`, zero inline compute asm). In the Track 5 live **Apple M5 Max** re-audit (`nyiso_1100_scen`, 5 interleaved reps, Apple Clang 21.0.0), fixing the three baseline handicaps — (1) missing `-mcpu=native` in `scripts/verify.sh`, (2) 145 stack spills from 12 un-restricted pointers sharing `uint8_t *scratch` in monolithic `main()`, and (3) Clang if-converting `if (cnt_c == 0)`/`if (rem_c == 0)` into 4 cross-domain GPR→SIMD `fmov/cmeq/dup/bit` stalls per `s` iteration — collapsed the ratio from **`1.194×`** (`831.88 ms` vs `697.01 ms`) to **`1.044×`** (`727.99 ms` vs `697.01 ms`, **`RECLASSIFIED_PARITY`**, **BIT-EXACT `0.00e+00` max abs / `0.00e+00` max rel** across all `1,100 × 12 = 13,200` doubles). Running forward `P` and backward `Q` in lockstep from both ends of each `wc`/`wd` block in `baselines/c/storagearb_c_simd.c` further eliminates serial max-scan stalls and achieves **`0.95×`** (`776.19 ms` vs `817.73 ms` on Apple M4, bit-exact `0.00e+00`) — meaning standard LLVM NEON-C matches or beats raw hand-emitted ARM64 while keeping full portability, maintainability, and multi-core scalability.
 
-| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| Benchmark Vintage & Host | Raw ARM64+NEON (`dist/storagearb_arm64`) | Matched NEON-C / LLVM | Scalar-C (`-O3` no-vec) | High-Level Baseline | Parity (`NEON-C` vs `ARM64`) | Verdict |
+| :--- | ---: | ---: | ---: | :--- | :--- | :--- |
+| **Original Published Receipt** *(pre-remediation; `-O3` missing `-mcpu=native`, un-restricted `main()`, `cnt_c`/`rem_c` if-conv)* | `1,398.57 ms` (`1.00×`) | `1,722.89 ms` (`1.23×`) | `2,738.37 ms` (`1.96×`) | `102.75 ms/solve` HiGHS LP (`80.8×`) / `446.63 ms/solve` NumPy DP (`351.3×`) | BIT-EXACT (`0.00e+00`) | *(Superseded — baseline handicap)* |
+| **Track 5 Fair-C Re-Audit — Apple M5 Max** *(5 interleaved reps, Apple Clang 21.0.0, `fair_c_check` `-O3 -mcpu=native`, `restrict`, block-strided Van Herk)* | **`697.01 ms`** (`1.00×`) | `831.88 ms` orig (`1.194×`) → **`727.99 ms`** fair (**`1.044×`**) | — | — | **BIT-EXACT (`0.00e+00` abs / `0.00e+00` rel, 13,200 doubles)** | **`RECLASSIFIED_PARITY`** |
+| **Remediated Live Receipt — Apple M4** *(`data/benchmark_results.json`, 7 interleaved reps, `-O3 -mcpu=native`, `restrict`, dual-ended block-strided Van Herk)* | **`817.73 ms`** (`1.00×`) | **`776.19 ms`** (**`0.95×`**, C faster) | `1,705.50 ms` (`2.09×`) | `93.66 ms/solve` HiGHS LP (`126.0×`) / `401.30 ms/solve` NumPy DP (`539.8×`) | **BIT-EXACT (`0.00e+00` across all 12 fields & trajectories)** | **`RECLASSIFIED_PARITY` (LLVM wins)** |
+
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched Fair NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3 -mcpu=native` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`NYISO 1,100-Solve Exact Bellman Storage DP (8,760h × S=51)`) | **`1,398.57 ms`** (`1.00×`) | `1,722.89 ms` (**`1.23×`**) | `2,738.37 ms` (`1.96×`) | 113,020 ms (HiGHS LP) (`80.8×` vs SciPy HiGHS LP (351× NumPy DP)) |
-| **Binary Footprint & Imports** | **`16,768 B`**, `90` NEON/Q ops, **`0` libc/libm imports** | `33,904 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Binary Footprint & Imports** | **`34,752 B`** (`3,696 B` `__text`), `27` `.2d` + `33` `.16b` NEON ops, **`0` libc/libm imports** | `33,936 B` (`clang`/LLVM; same backend as `rustc`) | `33,776 B` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
-*Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
+*Cross-suite context (66 dual-audited Apple Silicon repos, `N = 62` algorithm-matched NEON-C baselines):* raw published median was `1.005×` (geomean `1.0248×`, IQR `[0.925×, 1.113×]`, `9` clear wins `>= 1.20×`). After live Track 5 fair-C re-auditing of all 9 `ARM64_CLEAR_WIN` repos on Apple M5 Max (`-O3 -mcpu=native`, strict IEEE-754, zero inline compute asm), **`0 / 9` clear wins survive above `1.05×`**, moving the suite median to **`0.990×`** (geomean **`0.9573×`**, IQR **`[0.910×, 1.030×]`**; **`0`** clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `28` ties `0.95×–1.09×`, `24` LLVM wins `< 0.95×`). Across the program, **nearly 100% of the 100×–500× speedup over Python/SciPy comes from leaving interpreted runtimes, designing $O(T \cdot S)$ Van Herk DP, and writing explicit 128-bit NEON vectorization** — all of which portable C or Rust captures at parity with hand-emitted ARM64.

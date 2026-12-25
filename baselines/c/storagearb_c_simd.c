@@ -1,13 +1,14 @@
 /*
  * Matched NEON-C baseline for Grid-Scale Battery Storage Arbitrage DP.
- * Compiled with: clang -O3
+ * Compiled with: clang -O3 -mcpu=native
  *
  * Implements the EXACT same 2-wide NEON `.2d` paired separable Van Herk O(T*S)
- * Bellman backward-induction DP, SARB0001/SARO0001 wire format, private input
- * snapshot, TOCTOU-free fd aliasing guard (open without O_TRUNC -> fstat ->
- * compare -> ftruncate), validation guards, exit codes (0..13), unified 1 GiB
- * scratch budget, and CNTVCT_EL0/CNTFRQ_EL0 timer boundaries as
- * `dist/storagearb_arm64`.
+ * Bellman backward-induction DP (dual-ended block-strided prefix/suffix scan
+ * with `restrict` scratch arrays, strict IEEE-754, zero `-ffast-math`),
+ * SARB0001/SARO0001 wire format, private input snapshot, TOCTOU-free fd
+ * aliasing guard (open without O_TRUNC -> fstat -> compare -> ftruncate),
+ * validation guards, exit codes (0..13), unified 1 GiB scratch budget, and
+ * CNTVCT_EL0/CNTFRQ_EL0 timer boundaries as `dist/storagearb_arm64`.
  */
 #if !defined(__aarch64__)
 #error "storagearb_c_simd.c requires AArch64 NEON (__aarch64__)"
@@ -223,6 +224,192 @@ static inline int rollout_one(
         return EXIT_INFEASIBLE;
     }
     return EXIT_OK;
+}
+
+static __attribute__((noinline)) const float64x2_t *run_paired_van_herk(
+    int64_t S,
+    int64_t T,
+    int64_t kc0,
+    int64_t kd0,
+    const double *restrict p0,
+    const double *restrict p1,
+    float64x2_t v_kappa,
+    float64x2_t v_neg_cs,
+    float64x2_t v_ds,
+    float64x2_t *restrict vn,
+    float64x2_t *restrict vc,
+    float64x2_t *restrict A,
+    float64x2_t *restrict B,
+    float64x2_t *restrict P_A,
+    float64x2_t *restrict Q_A,
+    float64x2_t *restrict P_B,
+    float64x2_t *restrict Q_B,
+    uint64x2_t  *restrict idxP_A,
+    uint64x2_t  *restrict idxQ_A,
+    uint64x2_t  *restrict idxP_B,
+    uint64x2_t  *restrict idxQ_B,
+    int16_t     *restrict policy0,
+    int16_t     *restrict policy1
+) {
+    const int64_t Sm1 = S - 1;
+    const int64_t wc = kc0 + 1;
+    const int64_t wd = kd0 + 1;
+    const int64_t Lc = (Sm1 / wc) * wc;
+    const float64x2_t v_one_f = vdupq_n_f64(1.0);
+    const uint64x2_t v_one_u = vdupq_n_u64(1ULL);
+
+    for (int64_t t = T - 1; t >= 0; --t) {
+        double pt_arr[2] = { p0[t], p1[t] };
+        float64x2_t v_p = vld1q_f64(pt_arr);
+        float64x2_t v_c_chg = vmulq_f64(vaddq_f64(v_p, v_kappa), v_neg_cs);
+        float64x2_t v_c_dis = vmulq_f64(vsubq_f64(v_p, v_kappa), v_ds);
+
+        /* Pass 0: Linearized charge/discharge value transforms A[s], B[s] */
+        float64x2_t v_sf = vdupq_n_f64(0.0);
+        for (int64_t s = 0; s < S; ++s) {
+            float64x2_t v_n = vn[s];
+            A[s] = vfmaq_f64(v_n, v_c_chg, v_sf);
+            B[s] = vfmsq_f64(v_n, v_c_dis, v_sf);
+            v_sf = vaddq_f64(v_sf, v_one_f);
+        }
+
+        /* Pass 1: Textbook block-strided Van Herk for A (P_A forward + Q_A backward in lockstep) */
+        for (int64_t blk = 0; blk < S; blk += wc) {
+            int64_t end = blk + wc;
+            if (end > S) end = S;
+            int64_t last = end - 1;
+            int64_t len = end - blk;
+
+            float64x2_t cur_pa = A[blk];
+            uint64x2_t v_sif = vdupq_n_u64((uint64_t)blk);
+            uint64x2_t cur_ipa = v_sif;
+            P_A[blk] = cur_pa;
+            idxP_A[blk] = cur_ipa;
+
+            float64x2_t cur_qa = A[last];
+            uint64x2_t v_sib = vdupq_n_u64((uint64_t)last);
+            uint64x2_t cur_iqa = v_sib;
+            Q_A[last] = cur_qa;
+            idxQ_A[last] = cur_iqa;
+
+            for (int64_t k = 1; k < len; ++k) {
+                int64_t sf = blk + k;
+                int64_t sb = last - k;
+                v_sif = vaddq_u64(v_sif, v_one_u);
+                v_sib = vsubq_u64(v_sib, v_one_u);
+
+                float64x2_t v_af = A[sf];
+                float64x2_t v_ab = A[sb];
+
+                uint64x2_t mf = vcgtq_f64(v_af, cur_pa);
+                cur_pa = vbslq_f64(mf, v_af, cur_pa);
+                cur_ipa = vbslq_u64(mf, v_sif, cur_ipa);
+                P_A[sf] = cur_pa;
+                idxP_A[sf] = cur_ipa;
+
+                uint64x2_t mb = vcgeq_f64(v_ab, cur_qa);
+                cur_qa = vbslq_f64(mb, v_ab, cur_qa);
+                cur_iqa = vbslq_u64(mb, v_sib, cur_iqa);
+                Q_A[sb] = cur_qa;
+                idxQ_A[sb] = cur_iqa;
+            }
+        }
+
+        /* Pass 2: Textbook block-strided Van Herk for B (P_B forward + Q_B backward in lockstep) */
+        for (int64_t blk = 0; blk < S; blk += wd) {
+            int64_t end = blk + wd;
+            if (end > S) end = S;
+            int64_t last = end - 1;
+            int64_t len = end - blk;
+
+            float64x2_t cur_pb = B[blk];
+            uint64x2_t v_sif = vdupq_n_u64((uint64_t)blk);
+            uint64x2_t cur_ipb = v_sif;
+            P_B[blk] = cur_pb;
+            idxP_B[blk] = cur_ipb;
+
+            float64x2_t cur_qb = B[last];
+            uint64x2_t v_sib = vdupq_n_u64((uint64_t)last);
+            uint64x2_t cur_iqb = v_sib;
+            Q_B[last] = cur_qb;
+            idxQ_B[last] = cur_iqb;
+
+            for (int64_t k = 1; k < len; ++k) {
+                int64_t sf = blk + k;
+                int64_t sb = last - k;
+                v_sif = vaddq_u64(v_sif, v_one_u);
+                v_sib = vsubq_u64(v_sib, v_one_u);
+
+                float64x2_t v_bf = B[sf];
+                float64x2_t v_bb = B[sb];
+
+                uint64x2_t mf = vcgtq_f64(v_bf, cur_pb);
+                cur_pb = vbslq_f64(mf, v_bf, cur_pb);
+                cur_ipb = vbslq_u64(mf, v_sif, cur_ipb);
+                P_B[sf] = cur_pb;
+                idxP_B[sf] = cur_ipb;
+
+                uint64x2_t mb = vcgeq_f64(v_bb, cur_qb);
+                cur_qb = vbslq_f64(mb, v_bb, cur_qb);
+                cur_iqb = vbslq_u64(mb, v_sib, cur_iqb);
+                Q_B[sb] = cur_qb;
+                idxQ_B[sb] = cur_iqb;
+            }
+        }
+
+        /* Pass 3: Combine charge, discharge, and idle transitions */
+        v_sf = vdupq_n_f64(0.0);
+        uint64x2_t v_si = vdupq_n_u64(0ULL);
+        int16_t *restrict pr0 = policy0 + (uint64_t)t * (uint64_t)S;
+        int16_t *restrict pr1 = policy1 + (uint64_t)t * (uint64_t)S;
+
+        for (int64_t s = 0; s < S; ++s) {
+            float64x2_t best_a = Q_A[s];
+            uint64x2_t best_ia = idxQ_A[s];
+            if (s < Lc) {
+                int64_t r = s + kc0;
+                if (r > Sm1) r = Sm1;
+                float64x2_t pa_r = P_A[r];
+                uint64x2_t m = vcgtq_f64(pa_r, best_a);
+                best_a = vbslq_f64(m, pa_r, best_a);
+                best_ia = vbslq_u64(m, idxP_A[r], best_ia);
+            }
+            float64x2_t chg_val = vfmsq_f64(best_a, v_c_chg, v_sf);
+
+            float64x2_t best_b = P_B[s];
+            uint64x2_t best_ib = idxP_B[s];
+            if (s >= wd) {
+                int64_t l = s - kd0;
+                float64x2_t qb_l = Q_B[l];
+                uint64x2_t m = vcgeq_f64(qb_l, best_b);
+                best_b = vbslq_f64(m, qb_l, best_b);
+                best_ib = vbslq_u64(m, idxQ_B[l], best_ib);
+            }
+            float64x2_t dis_val = vfmaq_f64(best_b, v_c_dis, v_sf);
+
+            float64x2_t best = vn[s];
+            uint64x2_t best_idx = v_si;
+            uint64x2_t m1 = vcgtq_f64(chg_val, best);
+            best = vbslq_f64(m1, chg_val, best);
+            best_idx = vbslq_u64(m1, best_ia, best_idx);
+
+            uint64x2_t m2 = vcgtq_f64(dis_val, best);
+            best = vbslq_f64(m2, dis_val, best);
+            best_idx = vbslq_u64(m2, best_ib, best_idx);
+
+            vc[s] = best;
+            pr0[s] = (int16_t)vgetq_lane_u64(best_idx, 0);
+            pr1[s] = (int16_t)vgetq_lane_u64(best_idx, 1);
+
+            v_sf = vaddq_f64(v_sf, v_one_f);
+            v_si = vaddq_u64(v_si, v_one_u);
+        }
+
+        float64x2_t *restrict tmp = vn;
+        vn = vc;
+        vc = tmp;
+    }
+    return vn;
 }
 
 int main(int argc, char **argv) {
@@ -469,11 +656,6 @@ int main(int argc, char **argv) {
         }
 
         double delta_e1 = sc1->E_max / (double)Sm1;
-        int64_t wc = kc0 + 1;
-        int64_t wd = kd0 + 1;
-        int64_t Lc = (Sm1 / wc) * wc;
-        int64_t rem_c_init = Sm1 - Lc;
-        int64_t rem_d_init = Sm1 % wd;
 
         double kap_arr[2] = { sc0->kappa, sc1->kappa };
         double neg_cs_arr[2] = { -(delta_e0 / sc0->eta_c), -(delta_e1 / sc1->eta_c) };
@@ -481,166 +663,24 @@ int main(int argc, char **argv) {
         float64x2_t v_kappa = vld1q_f64(kap_arr);
         float64x2_t v_neg_cs = vld1q_f64(neg_cs_arr);
         float64x2_t v_ds = vld1q_f64(ds_arr);
-        float64x2_t v_one_f = vdupq_n_f64(1.0);
-        uint64x2_t v_one_u = vdupq_n_u64(1ULL);
 
         const double *p0 = prices + (uint64_t)sc0->price_series_idx * T;
         const double *p1 = prices + (uint64_t)sc1->price_series_idx * T;
 
-        float64x2_t *vn = V_next;
-        float64x2_t *vc = V_cur;
         for (int64_t s = 0; s < S; ++s) {
             double init_v[2] = {
                 (s < (int64_t)sc0->s_term_min) ? -1e300 : 0.0,
                 (s < (int64_t)sc1->s_term_min) ? -1e300 : 0.0
             };
-            vn[s] = vld1q_f64(init_v);
+            V_next[s] = vld1q_f64(init_v);
         }
 
-        for (int64_t t = (int64_t)T - 1; t >= 0; --t) {
-            double pt_arr[2] = { p0[t], p1[t] };
-            float64x2_t v_p = vld1q_f64(pt_arr);
-            float64x2_t v_c_chg = vmulq_f64(vaddq_f64(v_p, v_kappa), v_neg_cs);
-            float64x2_t v_c_dis = vmulq_f64(vsubq_f64(v_p, v_kappa), v_ds);
-
-            /* Pass 1 */
-            float64x2_t v_sf = vdupq_n_f64(0.0);
-            uint64x2_t v_si = vdupq_n_u64(0ULL);
-            int64_t cnt_c = 0, cnt_d = 0;
-            float64x2_t cur_pa = vdupq_n_f64(0.0), cur_pb = vdupq_n_f64(0.0);
-            uint64x2_t cur_ipa = vdupq_n_u64(0ULL), cur_ipb = vdupq_n_u64(0ULL);
-
-            for (int64_t s = 0; s < S; ++s) {
-                float64x2_t v_n = vn[s];
-                float64x2_t v_a = vfmaq_f64(v_n, v_c_chg, v_sf);
-                float64x2_t v_b = vfmsq_f64(v_n, v_c_dis, v_sf);
-                A[s] = v_a;
-                B[s] = v_b;
-
-                if (cnt_c == 0) {
-                    cur_pa = v_a;
-                    cur_ipa = v_si;
-                } else {
-                    uint64x2_t m = vcgtq_f64(v_a, cur_pa);
-                    cur_pa = vbslq_f64(m, v_a, cur_pa);
-                    cur_ipa = vbslq_u64(m, v_si, cur_ipa);
-                }
-                P_A[s] = cur_pa;
-                idxP_A[s] = cur_ipa;
-
-                if (cnt_d == 0) {
-                    cur_pb = v_b;
-                    cur_ipb = v_si;
-                } else {
-                    uint64x2_t m = vcgtq_f64(v_b, cur_pb);
-                    cur_pb = vbslq_f64(m, v_b, cur_pb);
-                    cur_ipb = vbslq_u64(m, v_si, cur_ipb);
-                }
-                P_B[s] = cur_pb;
-                idxP_B[s] = cur_ipb;
-
-                cnt_c++;
-                if (cnt_c == wc) cnt_c = 0;
-                cnt_d++;
-                if (cnt_d == wd) cnt_d = 0;
-                v_sf = vaddq_f64(v_sf, v_one_f);
-                v_si = vaddq_u64(v_si, v_one_u);
-            }
-
-            /* Pass 2 */
-            uint64x2_t v_si2 = vdupq_n_u64((uint64_t)Sm1);
-            float64x2_t cur_qa = A[Sm1], cur_qb = B[Sm1];
-            uint64x2_t cur_iqa = v_si2, cur_iqb = v_si2;
-            Q_A[Sm1] = cur_qa;
-            idxQ_A[Sm1] = cur_iqa;
-            Q_B[Sm1] = cur_qb;
-            idxQ_B[Sm1] = cur_iqb;
-            int64_t rem_c = rem_c_init;
-            int64_t rem_d = rem_d_init;
-
-            for (int64_t s = Sm1 - 1; s >= 0; --s) {
-                v_si2 = vsubq_u64(v_si2, v_one_u);
-                float64x2_t v_a = A[s];
-                float64x2_t v_b = B[s];
-                if (rem_c == 0) {
-                    rem_c = wc - 1;
-                    cur_qa = v_a;
-                    cur_iqa = v_si2;
-                } else {
-                    rem_c--;
-                    uint64x2_t m = vcgeq_f64(v_a, cur_qa);
-                    cur_qa = vbslq_f64(m, v_a, cur_qa);
-                    cur_iqa = vbslq_u64(m, v_si2, cur_iqa);
-                }
-                Q_A[s] = cur_qa;
-                idxQ_A[s] = cur_iqa;
-
-                if (rem_d == 0) {
-                    rem_d = wd - 1;
-                    cur_qb = v_b;
-                    cur_iqb = v_si2;
-                } else {
-                    rem_d--;
-                    uint64x2_t m = vcgeq_f64(v_b, cur_qb);
-                    cur_qb = vbslq_f64(m, v_b, cur_qb);
-                    cur_iqb = vbslq_u64(m, v_si2, cur_iqb);
-                }
-                Q_B[s] = cur_qb;
-                idxQ_B[s] = cur_iqb;
-            }
-
-            /* Pass 3 */
-            v_sf = vdupq_n_f64(0.0);
-            v_si = vdupq_n_u64(0ULL);
-            int16_t *pr0 = policy0 + (uint64_t)t * (uint64_t)S;
-            int16_t *pr1 = policy1 + (uint64_t)t * (uint64_t)S;
-
-            for (int64_t s = 0; s < S; ++s) {
-                float64x2_t best_a = Q_A[s];
-                uint64x2_t best_ia = idxQ_A[s];
-                if (s < Lc) {
-                    int64_t r = s + kc0;
-                    if (r > Sm1) r = Sm1;
-                    float64x2_t pa_r = P_A[r];
-                    uint64x2_t m = vcgtq_f64(pa_r, best_a);
-                    best_a = vbslq_f64(m, pa_r, best_a);
-                    best_ia = vbslq_u64(m, idxP_A[r], best_ia);
-                }
-                float64x2_t chg_val = vfmsq_f64(best_a, v_c_chg, v_sf);
-
-                float64x2_t best_b = P_B[s];
-                uint64x2_t best_ib = idxP_B[s];
-                if (s >= wd) {
-                    int64_t l = s - kd0;
-                    float64x2_t qb_l = Q_B[l];
-                    uint64x2_t m = vcgeq_f64(qb_l, best_b);
-                    best_b = vbslq_f64(m, qb_l, best_b);
-                    best_ib = vbslq_u64(m, idxQ_B[l], best_ib);
-                }
-                float64x2_t dis_val = vfmaq_f64(best_b, v_c_dis, v_sf);
-
-                float64x2_t best = vn[s];
-                uint64x2_t best_idx = v_si;
-                uint64x2_t m1 = vcgtq_f64(chg_val, best);
-                best = vbslq_f64(m1, chg_val, best);
-                best_idx = vbslq_u64(m1, best_ia, best_idx);
-
-                uint64x2_t m2 = vcgtq_f64(dis_val, best);
-                best = vbslq_f64(m2, dis_val, best);
-                best_idx = vbslq_u64(m2, best_ib, best_idx);
-
-                vc[s] = best;
-                pr0[s] = (int16_t)vgetq_lane_u64(best_idx, 0);
-                pr1[s] = (int16_t)vgetq_lane_u64(best_idx, 1);
-
-                v_sf = vaddq_f64(v_sf, v_one_f);
-                v_si = vaddq_u64(v_si, v_one_u);
-            }
-
-            float64x2_t *tmp = vn;
-            vn = vc;
-            vc = tmp;
-        }
+        const float64x2_t *vn = run_paired_van_herk(
+            S, (int64_t)T, kc0, kd0,
+            p0, p1, v_kappa, v_neg_cs, v_ds,
+            V_next, V_cur, A, B, P_A, Q_A, P_B, Q_B,
+            idxP_A, idxQ_A, idxP_B, idxQ_B, policy0, policy1
+        );
 
         int rc0 = rollout_one(i, 0, sc0, prices, T, policy0, vn, results, traj_base, &traj_written);
         if (rc0 != EXIT_OK) {
