@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Keep Python assertions active even when the caller enables optimization.
+unset PYTHONOPTIMIZE
 # Hardened zero-rework verification gate suite for storagearb-silicon.
 # Self-contained: zero external dotfile dependencies, fail-closed on every gate.
 set -euo pipefail
